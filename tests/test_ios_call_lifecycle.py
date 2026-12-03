@@ -12,8 +12,9 @@ SOURCE = ROOT / "src/ios/CordovaCall.m"
 
 PREAMBLE = r"""
 #import <Foundation/Foundation.h>
-#import <JavaScriptCore/JavaScriptCore.h>
 #import <dispatch/dispatch.h>
+
+static const NSUInteger MAX_PENDING_LOG_MESSAGES = 500;
 
 enum { CDVCommandStatus_OK = 1, CDVCommandStatus_ERROR = 9 };
 enum { CXHandleTypePhoneNumber, CXCallEndedReasonRemoteEnded, CXCallEndedReasonFailed };
@@ -62,6 +63,7 @@ NSUInteger bgTask;
 @interface CDVPluginResult : NSObject
 @property int status;
 @property id value;
+@property BOOL keepsCallback;
 + (instancetype)resultWithStatus:(int)status messageAsString:(NSString *)value;
 + (instancetype)resultWithStatus:(int)status messageAsDictionary:(NSDictionary *)value;
 - (void)setKeepCallbackAsBool:(BOOL)value;
@@ -74,7 +76,7 @@ NSUInteger bgTask;
 + (instancetype)resultWithStatus:(int)status messageAsDictionary:(NSDictionary *)value {
     return [self resultWithStatus:status messageAsString:(id)value];
 }
-- (void)setKeepCallbackAsBool:(BOOL)value {}
+- (void)setKeepCallbackAsBool:(BOOL)value { self.keepsCallback = value; }
 - (void)setKeepCallback:(NSNumber *)value {}
 @end
 
@@ -193,12 +195,20 @@ NSUInteger bgTask;
 
 @interface FakeDelegate : NSObject
 @property NSMutableDictionary<NSString *, CDVPluginResult *> *results;
+@property NSMutableDictionary<NSString *, NSMutableArray<CDVPluginResult *> *> *resultHistory;
 - (void)sendPluginResult:(CDVPluginResult *)result callbackId:(NSString *)callbackId;
 @end
 @implementation FakeDelegate
-- (instancetype)init { self = [super init]; self.results = [NSMutableDictionary new]; return self; }
+- (instancetype)init {
+    self = [super init]; self.results = [NSMutableDictionary new];
+    self.resultHistory = [NSMutableDictionary new]; return self;
+}
 - (void)sendPluginResult:(CDVPluginResult *)result callbackId:(NSString *)callbackId {
-    if (callbackId.length) self.results[callbackId] = result;
+    if (callbackId.length) {
+        self.results[callbackId] = result;
+        if (!self.resultHistory[callbackId]) self.resultHistory[callbackId] = [NSMutableArray new];
+        [self.resultHistory[callbackId] addObject:result];
+    }
 }
 @end
 
@@ -211,27 +221,25 @@ typedef NSString *PKPushType;
 @implementation PKPushPayload
 @end
 
-@interface WKWebView : NSObject
-@property NSString *script;
-- (void)evaluateJavaScript:(NSString *)script completionHandler:(void (^)(id, NSError *))completion;
+@interface FakePlugin : NSObject
+- (void)onReset;
 @end
-@implementation WKWebView
-- (void)evaluateJavaScript:(NSString *)script completionHandler:(void (^)(id, NSError *))completion {
-    NSAssert(NSThread.isMainThread, @"WebView evaluation must run on the main thread");
-    self.script = script;
-    completion(nil, nil);
-}
+@implementation FakePlugin
+- (void)onReset {}
 @end
 
-@interface CordovaCall : NSObject
+@interface CordovaCall : FakePlugin
 @property NSMutableDictionary *activeCalls;
 @property NSMutableSet *endedSessionIds;
 @property FakeCallKit *provider, *callController;
 @property FakeDelegate *commandDelegate;
 @property NSString *VoIPPushClassName, *VoIPPushMethodName, *VoIPPushCallbackId;
 @property CXCall *observedCall;
-@property WKWebView *webView;
+@property (copy) NSString *logCallbackId;
+@property NSMutableArray<NSString *> *pendingLogMessages;
+@property NSUInteger droppedLogMessageCount;
 - (void)logMessage:(NSString *)message;
+- (void)sendLogMessage:(NSString *)line;
 - (void)stopKeepAlive:(CDVInvokedUrlCommand *)command;
 - (void)setupAudioSession;
 - (void)_endBackgroundTask;
@@ -265,6 +273,15 @@ typedef NSString *PKPushType;
 TESTS = r"""
 static void check(BOOL condition, NSString *message) {
     if (!condition) { NSLog(@"FAIL: %@", message); exit(1); }
+}
+static void drainMainQueue(void) {
+    __block BOOL drained = NO;
+    dispatch_async(dispatch_get_main_queue(), ^{ drained = YES; });
+    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:2];
+    while (!drained && [deadline timeIntervalSinceNow] > 0) {
+        [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+    }
+    check(drained, @"main queue drains");
 }
 static void answer(CordovaCall *plugin, NSString *callbackId) {
     [plugin answerCall:[[CDVInvokedUrlCommand alloc]
@@ -1026,7 +1043,7 @@ int main(int argc, const char *argv[]) {
             }
             answer(p, @"late");
             check([[p.commandDelegate.results[@"late"] value][@"callEnded"] boolValue], @"retry stays rejected");
-        } else if ([scenario isEqual:@"new-push"]) {
+        } else if ([scenario isEqual:@"new-push"] || [scenario isEqual:@"push-ui-answer-logs"]) {
             [p.endedSessionIds addObject:@"another-session"];
             __block int completed = 0;
             [p pushRegistry:nil didReceiveIncomingPushWithPayload:push() forType:nil
@@ -1036,6 +1053,19 @@ int main(int argc, const char *argv[]) {
             check(p.commandDelegate.results[@"push"] != nil, @"new push forwarded");
             check(completed == 1, @"new push completes once");
             check([p.endedSessionIds containsObject:@"another-session"], @"unrelated ended session preserved");
+            if ([scenario isEqual:@"push-ui-answer-logs"]) {
+                callbackIds[@"answer"] = [NSMutableArray new];
+                p.provider.reportCompletion(nil);
+                CXAnswerCallAction *action = [[CXAnswerCallAction alloc] initWithCallUUID:p.provider.reports.lastObject];
+                [p provider:p.provider performAnswerCallAction:action];
+                check(action.fulfilled && pendingCallResponses.count == 0, @"answer waits for audio");
+                [p provider:p.provider didActivateAudioSession:[AVAudioSession sharedInstance]];
+                check(pendingCallResponses.count == 1, @"answer waits for JS registration");
+                [p registerEvent:[[CDVInvokedUrlCommand alloc] initWithArguments:@[@"answer"]
+                    callbackId:@"answer-listener" className:@"" methodName:@""]];
+                check([p.commandDelegate.results[@"answer-listener"].value isEqual:push().dictionaryPayload[@"data"][@"payload"]],
+                    @"replay delivers the original push payload");
+            }
         } else if ([scenario isEqual:@"already-connected"] || [scenario isEqual:@"outgoing"]) {
             p.activeCalls[@"session"] = [p newActiveCallEntryWithUUID:[NSUUID UUID]];
             p.observedCall = [CXCall new];
@@ -1047,22 +1077,30 @@ int main(int argc, const char *argv[]) {
             check(p.provider.reports.count == 0, @"no new report");
             check(p.provider.transactions.count == 0, @"no answer transaction");
         } else if ([scenario isEqual:@"console-log"]) {
-            NSRunLoop *runLoop = [NSRunLoop currentRunLoop];
-            p.webView = [WKWebView new];
             NSString *message = @"\"]; logged.push('unexpected'); // \\\n\t caf\u00e9 \u2028 \u2029";
-            dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+            dispatch_sync(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
                 [p logMessage:message];
             });
-            NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:2];
-            while (!p.webView.script && [deadline timeIntervalSinceNow] > 0) {
-                [runLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+            [p logMessage:@"second cold-start line"];
+            drainMainQueue();
+            [p registerLogListener:[[CDVInvokedUrlCommand alloc] initWithArguments:@[]
+                callbackId:@"logs" className:@"" methodName:@""]];
+            [p logMessage:@"live line"];
+            drainMainQueue();
+            NSArray<CDVPluginResult *> *logs = p.commandDelegate.resultHistory[@"logs"];
+            check([[logs valueForKey:@"value"] isEqualToArray:@[message, @"second cold-start line", @"live line"]],
+                @"listener receives original cold-start and live lines in order");
+            for (CDVPluginResult *result in logs) {
+                check(result.status == CDVCommandStatus_OK && result.keepsCallback, @"log result keeps callback open");
             }
-            check(p.webView.script != nil, @"log message reaches WebView");
-            JSContext *context = [JSContext new];
-            [context evaluateScript:@"var logged = []; var console = { log: function (message) { logged.push(message); } };"];
-            [context evaluateScript:p.webView.script];
-            check(!context.exception && [[context[@"logged"] toArray] isEqualToArray:@[message]],
-                @"console receives exactly the original message");
+            [p onReset];
+            [p logMessage:@"line during reload"];
+            drainMainQueue();
+            [p registerLogListener:[[CDVInvokedUrlCommand alloc] initWithArguments:@[]
+                callbackId:@"new-logs" className:@"" methodName:@""]];
+            check(logs.count == 3, @"no logs go to the old listener after reset");
+            check([[p.commandDelegate.resultHistory[@"new-logs"] valueForKey:@"value"] isEqualToArray:@[@"line during reload"]],
+                @"new listener receives unread lines without replaying prior deliveries");
         } else {
             check(NO, @"unknown scenario");
         }
@@ -1097,6 +1135,9 @@ METHODS = [
     "newActiveCallEntryWithUUID:",
     "didReceiveIncomingPushWithPayload:",
     "logMessage:",
+    "registerLogListener:",
+    "sendLogMessage:",
+    "onReset",
 ]
 
 
@@ -1107,9 +1148,9 @@ class IOSCallLifecycleTests(unittest.TestCase):
         methods = []
         for name in METHODS:
             start = next(
-                source.index(line)
+                source.index(line + "\n")
                 for line in source.splitlines()
-                if line.startswith("- (") and re.search(r"\b" + re.escape(name), line)
+                if line.startswith("- (") and not line.endswith(";") and re.search(r"\b" + re.escape(name), line)
             )
             # Include only the selected production method, not comments before the next method.
             end = source.index("\n}\n", start) + len("\n}\n")
@@ -1121,14 +1162,14 @@ class IOSCallLifecycleTests(unittest.TestCase):
         harness.write_text(PREAMBLE + "\n".join(methods) + "\n@end\n" + TESTS)
         subprocess.run(
             ["xcrun", "clang", "-fobjc-arc", "-fblocks", "-Werror",
-             "-framework", "Foundation", "-framework", "JavaScriptCore", str(harness), "-o", str(cls.binary)],
+             "-framework", "Foundation", str(harness), "-o", str(cls.binary)],
             check=True,
         )
 
     def test_report_answer_retry(self):
         self.run_scenario("report-answer-retry")
 
-    def test_console_log_preserves_message(self):
+    def test_console_log_replays_startup_and_forwards_live_messages(self):
         self.run_scenario("console-log")
 
     def test_report_failure(self):
@@ -1247,6 +1288,32 @@ class IOSCallLifecycleTests(unittest.TestCase):
 
     def test_new_push(self):
         self.run_scenario("new-push")
+
+    def test_push_ui_answer_logs_follow_lifecycle(self):
+        self.assert_scenario_logs("push-ui-answer-logs", (
+            "starting new incoming call; sessionId=session",
+            "CallKit accepted report; sessionId=session",
+            "fulfilled CallKit UI answer; waiting for CallKit audio activation; sessionId=session",
+            "answer audio is ready; sessionId=session",
+            "queuing CallKit UI answer until a JavaScript listener registers; sessionId=session",
+            "replaying queued CallKit UI answer; sessionId=session",
+        ))
+
+    def test_ended_push_and_late_answer_log_reasons(self):
+        self.assert_scenario_logs("push-after-end", (
+            "sessionId session already ended",
+            "reported and ended dummy CallKit call",
+            "rejected because call is ending or ended; sessionId=session",
+        ))
+
+    def assert_scenario_logs(self, name, markers):
+        result = subprocess.run([str(self.binary), name], text=True, stderr=subprocess.PIPE, encoding="utf-8")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        position = 0
+        for marker in markers:
+            found = result.stderr.find(marker, position)
+            self.assertNotEqual(found, -1, f"Missing or out-of-order log {marker!r}:\n{result.stderr}")
+            position = found + len(marker)
 
     def run_scenario(self, name):
         subprocess.run([str(self.binary), name], check=True)
