@@ -1,5 +1,15 @@
 var exec = require('cordova/exec');
 
+if (require('cordova').platformId === 'ios') {
+  document.addEventListener('deviceready', function () {
+    exec(function (message) {
+      console.log(message);
+    }, function (error) {
+      console.error("Could not register CallKit log listener:", error);
+    }, "CordovaCall", "registerLogListener", []);
+  }, false);
+}
+
 // Standardized Audio Route Constants (used by both platforms)
 exports.AudioRoute = {
   EARPIECE: 'earpiece',

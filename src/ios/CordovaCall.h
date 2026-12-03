@@ -61,6 +61,7 @@
 - (void)wsSend:(CDVInvokedUrlCommand*)command;
 - (void)wsClose:(CDVInvokedUrlCommand*)command;
 - (void)log:(CDVInvokedUrlCommand*)command;
+- (void)registerLogListener:(CDVInvokedUrlCommand *)command;
 
 - (void)receiveCallFromRecents:(NSNotification *) notification;
 - (void)handleAudioRouteChange:(NSNotification *) notification;

@@ -8,6 +8,15 @@
 #import <WebRTC/RTCAudioSession.h>
 #import <WebRTC/RTCAudioSessionConfiguration.h>
 
+static const NSUInteger MAX_PENDING_LOG_MESSAGES = 500;
+
+@interface CordovaCall ()
+@property (nonatomic, copy) NSString *logCallbackId;
+@property (nonatomic, strong) NSMutableArray<NSString *> *pendingLogMessages;
+@property (nonatomic) NSUInteger droppedLogMessageCount;
+- (void)sendLogMessage:(NSString *)line;
+@end
+
 @implementation CordovaCall
 
 @synthesize VoIPPushCallbackId, VoIPPushClassName, VoIPPushMethodName;
@@ -331,7 +340,6 @@ NSString* const KEY_VOIP_PUSH_TOKEN = @"PK_deviceToken";
 // Ensures WebRTC is initialized before allowing any mute/unmute actions
 - (void)receiveCall:(CDVInvokedUrlCommand*)command
 {
-    [self logMessage:@"receiveCall"];
     BOOL hasId = ![[command.arguments objectAtIndex:1] isEqual:[NSNull null]];
     NSString* callName = [command.arguments objectAtIndex:0];
     if (![callName isKindOfClass:[NSString class]] || [callName length] == 0) {
@@ -344,6 +352,7 @@ NSString* const KEY_VOIP_PUSH_TOKEN = @"PK_deviceToken";
     NSString* sessionId = [command.arguments objectAtIndex:2];
     // We must always be provided a sessionId because we need to identify the call
     if (sessionId == nil) {
+        [self logMessage:@"receiveCall: cannot report an incoming call without a sessionId"];
         [self.commandDelegate sendPluginResult:[CDVPluginResult resultWithStatus:CDVCommandStatus_ERROR messageAsString:@"sessionId cannot be nil"] callbackId:command.callbackId];
         return;
     }
@@ -375,6 +384,7 @@ NSString* const KEY_VOIP_PUSH_TOKEN = @"PK_deviceToken";
 {
     NSMutableDictionary *entry = self.activeCalls[sessionId];
     if ([entry[@"reportInFlight"] boolValue]) {
+        [self logMessage:[NSString stringWithFormat:@"incoming report: joining in-flight report; sessionId=%@ callUUID=%@", sessionId, entry[@"callUUID"]]];
         [entry[@"reportCompletions"] addObject:[completion copy]];
         return;
     }
@@ -399,13 +409,16 @@ NSString* const KEY_VOIP_PUSH_TOKEN = @"PK_deviceToken";
     callUpdate.supportsUngrouping = NO;
     callUpdate.supportsHolding = YES;
     callUpdate.supportsDTMF = enableDTMF;
+    [self logMessage:[NSString stringWithFormat:@"incoming report: reporting to CallKit; sessionId=%@ callUUID=%@", sessionId, callUUID]];
     [self.provider reportNewIncomingCallWithUUID:callUUID update:callUpdate completion:^(NSError * _Nullable error) {
         if (self.activeCalls[sessionId] != entry) {
+            [self logMessage:[NSString stringWithFormat:@"incoming report: completion belongs to a removed or replaced call; sessionId=%@ callUUID=%@ error=%@", sessionId, callUUID, error]];
             completeReport(error, NO);
             return;
         }
         entry[@"reportInFlight"] = @NO;
         if (error != nil) {
+            [self logMessage:[NSString stringWithFormat:@"incoming report: CallKit rejected report; sessionId=%@ callUUID=%@ error=%@", sessionId, callUUID, error]];
             if (![entry[@"reportSucceeded"] boolValue]) {
                 entry[@"pendingAnswer"] = @NO;
                 [self _settleAnswerWaitersForSessionId:sessionId errorMessage:[error localizedDescription]];
@@ -415,7 +428,9 @@ NSString* const KEY_VOIP_PUSH_TOKEN = @"PK_deviceToken";
             return;
         }
         self.activeCalls[sessionId][@"reportSucceeded"] = @YES;
+        [self logMessage:[NSString stringWithFormat:@"incoming report: CallKit accepted report; sessionId=%@ callUUID=%@", sessionId, callUUID]];
         if ([entry[@"pendingEndAfterReport"] boolValue]) {
+            [self logMessage:[NSString stringWithFormat:@"incoming report: applying end requested before registration; sessionId=%@ callUUID=%@", sessionId, callUUID]];
             [self.provider reportCallWithUUID:callUUID endedAtDate:nil reason:CXCallEndedReasonRemoteEnded];
             [self rejectPendingCommandsForSessionId:sessionId];
             [self _removeEndedCallForSessionId:sessionId];
@@ -452,9 +467,9 @@ NSString* const KEY_VOIP_PUSH_TOKEN = @"PK_deviceToken";
 // Arguments: sessionId, callName, callId (handle), callData (payload of the answer/reject events).
 - (void)answerCall:(CDVInvokedUrlCommand*)command
 {
-    [self logMessage:@"answerCall"];
     id sessionIdArg = [command argumentAtIndex:0];
     if (![sessionIdArg isKindOfClass:[NSString class]] || [sessionIdArg length] == 0) {
+        [self logMessage:@"answerCall: rejected because sessionId is missing or invalid"];
         [self.commandDelegate sendPluginResult:[CDVPluginResult resultWithStatus:CDVCommandStatus_ERROR messageAsString:@"sessionId cannot be empty"] callbackId:command.callbackId];
         return;
     }
@@ -468,13 +483,17 @@ NSString* const KEY_VOIP_PUSH_TOKEN = @"PK_deviceToken";
 
     NSMutableDictionary *entry = self.activeCalls[sessionId];
     CXCall *call = [self callForSessionId:sessionId];
+    [self logMessage:[NSString stringWithFormat:@"answerCall: app requested answer; sessionId=%@ callUUID=%@", sessionId, entry[@"callUUID"]]];
     if (call.hasEnded || [entry[@"pendingDismiss"] boolValue] || [entry[@"pendingEnd"] boolValue] ||
         (!entry && !call && [self.endedSessionIds containsObject:sessionId])) {
+        [self logMessage:[NSString stringWithFormat:@"answerCall: rejected because call is ending or ended; sessionId=%@ observerEnded=%d pendingDismiss=%d pendingEnd=%d endedSession=%d",
+            sessionId, call.hasEnded, [entry[@"pendingDismiss"] boolValue], [entry[@"pendingEnd"] boolValue], [self.endedSessionIds containsObject:sessionId]]];
         NSDictionary *resultDict = @{ @"message": ANSWER_ERROR_CALL_ENDED, @"sessionId": sessionId, @"callEnded": @YES };
         [self.commandDelegate sendPluginResult:[CDVPluginResult resultWithStatus:CDVCommandStatus_ERROR messageAsDictionary:resultDict] callbackId:command.callbackId];
         return;
     }
     if (call.isOutgoing || [entry[@"isOutgoing"] boolValue]) {
+        [self logMessage:[NSString stringWithFormat:@"answerCall: rejected because this is an outgoing call; sessionId=%@", sessionId]];
         NSDictionary *resultDict = @{ @"message": @"Not an incoming call", @"sessionId": sessionId };
         [self.commandDelegate sendPluginResult:[CDVPluginResult resultWithStatus:CDVCommandStatus_ERROR messageAsDictionary:resultDict] callbackId:command.callbackId];
         return;
@@ -502,7 +521,10 @@ NSString* const KEY_VOIP_PUSH_TOKEN = @"PK_deviceToken";
     if (call || [entry[@"reportSucceeded"] boolValue]) {
         if (call.hasConnected) {
             // Already answered (e.g. in the CallKit UI): settle once its audio activation was handled
-            if (![self _hasPendingAnswerEmitForSessionId:sessionId]) {
+            BOOL waitingForAudio = [self _hasPendingAnswerEmitForSessionId:sessionId];
+            [self logMessage:[NSString stringWithFormat:@"answerCall: already connected; %@; sessionId=%@",
+                waitingForAudio ? @"waiting for audio activation" : @"no answer activation pending", sessionId]];
+            if (!waitingForAudio) {
                 [self _settleAnswerWaitersForSessionId:sessionId errorMessage:nil];
             }
         } else {
@@ -513,12 +535,10 @@ NSString* const KEY_VOIP_PUSH_TOKEN = @"PK_deviceToken";
 
     // Answer once the in-flight (or the following) report has registered the call with CallKit
     entry[@"pendingAnswer"] = @YES;
+    [self logMessage:[NSString stringWithFormat:@"answerCall: %@ before answering; sessionId=%@ callUUID=%@",
+        needsReport ? @"reporting an unregistered incoming call" : @"waiting for the in-flight incoming report", sessionId, entry[@"callUUID"]]];
     if (needsReport) {
-        [self _reportIncomingCallForSessionId:sessionId callName:callName callId:callId completion:^(NSError * _Nullable error, BOOL dismissed) {
-            if (error != nil) {
-                [self logMessage:[NSString stringWithFormat:@"answerCall: failed to report incoming call for sessionId %@: %@", sessionId, error.localizedDescription]];
-            }
-        }];
+        [self _reportIncomingCallForSessionId:sessionId callName:callName callId:callId completion:^(NSError * _Nullable error, BOOL dismissed) {}];
     }
 }
 
@@ -529,16 +549,22 @@ NSString* const KEY_VOIP_PUSH_TOKEN = @"PK_deviceToken";
     CXCall *call = [self callForSessionId:sessionId];
     if (!entry || call.hasEnded || [entry[@"pendingDismiss"] boolValue] || [entry[@"pendingEnd"] boolValue] ||
         (!call && ![entry[@"reportSucceeded"] boolValue])) {
+        [self logMessage:[NSString stringWithFormat:@"answerCall: cannot submit answer because call is ending, ended, or not registered; sessionId=%@", sessionId]];
         [self _settleAnswerWaitersForSessionId:sessionId errorMessage:ANSWER_ERROR_CALL_ENDED];
         return;
     }
     if ([entry[@"answerActivationCompleted"] boolValue] || call.hasConnected) {
-        if (![self _hasPendingAnswerEmitForSessionId:sessionId]) {
+        BOOL waitingForAudio = [self _hasPendingAnswerEmitForSessionId:sessionId];
+        [self logMessage:[NSString stringWithFormat:@"answerCall: no second answer action needed; %@; sessionId=%@",
+            waitingForAudio ? @"waiting for audio activation" : @"no answer activation pending", sessionId]];
+        if (!waitingForAudio) {
             [self _settleAnswerWaitersForSessionId:sessionId errorMessage:nil];
         }
         return;
     }
     if ([entry[@"answerRequested"] boolValue] || [self _hasPendingAnswerEmitForSessionId:sessionId]) {
+        [self logMessage:[NSString stringWithFormat:@"answerCall: joining existing %@; sessionId=%@",
+            [entry[@"answerRequested"] boolValue] ? @"answer transaction" : @"answer awaiting audio activation", sessionId]];
         return;
     }
     entry[@"answerRequested"] = @YES;
@@ -548,12 +574,15 @@ NSString* const KEY_VOIP_PUSH_TOKEN = @"PK_deviceToken";
     // Mark the action as programmatic (no callbackId: answerWaiters are settled instead), so its deferred answer
     // is not emitted as a CallKit UI answer event. Pre-populated as performAnswerCallAction can fire first.
     entry[@"callbackMap"][answerAction.UUID.UUIDString] = [@{ @"event": @"answerCall" } mutableCopy];
+    [self logMessage:[NSString stringWithFormat:@"answerCall: submitting transaction; sessionId=%@ callUUID=%@ actionUUID=%@", sessionId, answerAction.callUUID, answerAction.UUID]];
     [self.callController requestTransaction:transaction completion:^(NSError * _Nullable error) {
         if (error == nil) {
+            [self logMessage:[NSString stringWithFormat:@"answerCall: CallKit accepted transaction; sessionId=%@ actionUUID=%@", sessionId, answerAction.UUID]];
             return;
         }
-        [self logMessage:[NSString stringWithFormat:@"answerCall: CXAnswerCallAction failed for sessionId %@: %@", sessionId, error.localizedDescription]];
+        [self logMessage:[NSString stringWithFormat:@"answerCall: CallKit rejected transaction; sessionId=%@ actionUUID=%@ error=%@", sessionId, answerAction.UUID, error]];
         if (self.activeCalls[sessionId] != entry) {
+            [self logMessage:[NSString stringWithFormat:@"answerCall: ignoring transaction failure for removed or replaced call; sessionId=%@ actionUUID=%@", sessionId, answerAction.UUID]];
             return;
         }
         [entry[@"callbackMap"] removeObjectForKey:answerAction.UUID.UUIDString];
@@ -566,7 +595,10 @@ NSString* const KEY_VOIP_PUSH_TOKEN = @"PK_deviceToken";
         if (currentCall.hasConnected || [entry[@"answerActivationCompleted"] boolValue] ||
             [self _hasPendingAnswerEmitForSessionId:sessionId]) {
             // Answered meanwhile (e.g. in the CallKit UI): settle once its audio activation was handled
-            if (![self _hasPendingAnswerEmitForSessionId:sessionId]) {
+            BOOL waitingForAudio = [self _hasPendingAnswerEmitForSessionId:sessionId];
+            [self logMessage:[NSString stringWithFormat:@"answerCall: answer already in progress or completed despite transaction failure; %@; sessionId=%@",
+                waitingForAudio ? @"waiting for audio activation" : @"no answer activation pending", sessionId]];
+            if (!waitingForAudio) {
                 [self _settleAnswerWaitersForSessionId:sessionId errorMessage:nil];
             }
             return;
@@ -698,6 +730,10 @@ NSString* const KEY_VOIP_PUSH_TOKEN = @"PK_deviceToken";
     CXCall *call = [self callForSessionId:sessionId];
     NSMutableDictionary *entry = self.activeCalls[sessionId];
     if (entry) {
+        if ([entry[@"pendingAnswer"] boolValue] || [entry[@"answerRequested"] boolValue] ||
+            [self _hasPendingAnswerEmitForSessionId:sessionId]) {
+            [self logMessage:[NSString stringWithFormat:@"endCall: app requested end while answer was pending; sessionId=%@", sessionId]];
+        }
         entry[@"pendingEnd"] = @YES;
         entry[@"pendingAnswer"] = @NO;
         [self _settleAnswerWaitersForSessionId:sessionId errorMessage:ANSWER_ERROR_CALL_ENDED];
@@ -707,6 +743,7 @@ NSString* const KEY_VOIP_PUSH_TOKEN = @"PK_deviceToken";
     BOOL answerActivated = [entry[@"answerActivationCompleted"] boolValue];
     if ([entry[@"reportInFlight"] boolValue] && ![entry[@"reportSucceeded"] boolValue] &&
         !call.hasConnected && !answerActivated) {
+        [self logMessage:[NSString stringWithFormat:@"endCall: deferring end until CallKit registers the incoming call; sessionId=%@", sessionId]];
         entry[@"pendingEndAfterReport"] = @YES;
         [self.endedSessionIds addObject:sessionId];
         NSDictionary *resultDict = @{ @"message": @"Call end deferred until registration", @"sessionId": sessionId };
@@ -762,6 +799,7 @@ NSString* const KEY_VOIP_PUSH_TOKEN = @"PK_deviceToken";
         // Gets all of the pending answer call responses, actions on each one and then deletes them all from pendingCallResponses
         NSArray *answers = [pendingCallResponses filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"type == %@", PENDING_RESPONSE_ANSWER]];
         for (NSDictionary *answer in answers) {
+            [self logMessage:[NSString stringWithFormat:@"registerEvent: replaying queued CallKit UI answer; sessionId=%@", answer[@"sessionId"]]];
             [self triggerCordovaEventForCallResponse:@"answer" sessionId:answer[@"sessionId"]];
         }
         [pendingCallResponses removeObjectsInArray:answers];
@@ -770,6 +808,7 @@ NSString* const KEY_VOIP_PUSH_TOKEN = @"PK_deviceToken";
         // Gets all of the pending reject call responses, actions on each one and then deletes them all from pendingCallResponses
         NSArray *rejects = [pendingCallResponses filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"type == %@", PENDING_RESPONSE_REJECT]];
         for (NSDictionary *reject in rejects) {
+            [self logMessage:[NSString stringWithFormat:@"registerEvent: replaying queued reject; sessionId=%@", reject[@"sessionId"]]];
             [self sendCordovaEventForCallResponse:@"reject" callData:reject[@"callData"]];
         }
         [pendingCallResponses removeObjectsInArray:rejects];
@@ -1226,6 +1265,9 @@ NSString* const KEY_VOIP_PUSH_TOKEN = @"PK_deviceToken";
 
             // Keep events for the next stage if this callback should not handle them.
             if ([blockedEventTypes containsObject:eventType]) {
+                if ([eventType isEqualToString:@"answer"]) {
+                    [self logMessage:[NSString stringWithFormat:@"%@: keeping answer queued for CallKit audio activation; sessionId=%@ actionUUID=%@", source, sessionId, uuidStr]];
+                }
                 [remainingItems addObject:item];
                 continue;
             }
@@ -1233,17 +1275,22 @@ NSString* const KEY_VOIP_PUSH_TOKEN = @"PK_deviceToken";
             if ([eventType isEqualToString:@"answer"]) {
                 // Answered and CallKit activated the audio session: the call's media can be created now
                 self.activeCalls[sessionId][@"answerActivationCompleted"] = @YES;
+                [self logMessage:[NSString stringWithFormat:@"%@: answer audio is ready; sessionId=%@ actionUUID=%@", source, sessionId, uuidStr]];
                 [self _settleAnswerWaitersForSessionId:sessionId errorMessage:nil];
             }
 
             if (self.activeCalls[sessionId][@"callbackMap"][uuidStr]) {
                 // Programmatic action: resolve the JS promise only.
+                if ([eventType isEqualToString:@"answer"]) {
+                    [self logMessage:[NSString stringWithFormat:@"%@: programmatic answer; no CallKit UI answer event; sessionId=%@", source, sessionId]];
+                }
                 [self resolveCommandForSessionId:sessionId actionUUIDString:uuidStr];
             } else if ([eventType isEqualToString:@"answer"]) {
-                [self logMessage:[NSString stringWithFormat:@"%@: emitting deferred answer for sessionId=%@", source, sessionId]];
                 if ([callbackIds[@"answer"] count] == 0) {
+                    [self logMessage:[NSString stringWithFormat:@"%@: queuing CallKit UI answer until a JavaScript listener registers; sessionId=%@", source, sessionId]];
                     [pendingCallResponses addObject:@{ @"type": PENDING_RESPONSE_ANSWER, @"sessionId": sessionId }];
                 } else {
+                    [self logMessage:[NSString stringWithFormat:@"%@: sending CallKit UI answer to JavaScript; sessionId=%@", source, sessionId]];
                     [self triggerCordovaEventForCallResponse:@"answer" sessionId:sessionId];
                 }
             } else if ([eventType isEqualToString:@"sendCall"]) {
@@ -1404,11 +1451,19 @@ NSString* const KEY_VOIP_PUSH_TOKEN = @"PK_deviceToken";
 
 - (void)provider:(CXProvider *)provider performAnswerCallAction:(CXAnswerCallAction *)action
 {
-    [self logMessage:@"performAnswerCallAction"];
     [self setupAudioSession];
     [action fulfill];
 
     NSString *sessionId = [self sessionIdForUUID:action.callUUID];
+    if (sessionId) {
+        BOOL programmatic = self.activeCalls[sessionId][@"callbackMap"][action.UUID.UUIDString] != nil;
+        [self logMessage:[NSString stringWithFormat:@"performAnswerCallAction: fulfilled %@ answer; %@; sessionId=%@ callUUID=%@ actionUUID=%@",
+            programmatic ? @"app-requested" : @"CallKit UI",
+            callKitAudioSessionActive ? @"reusing active audio session" : @"waiting for CallKit audio activation",
+            sessionId, action.callUUID, action.UUID]];
+    } else {
+        [self logMessage:[NSString stringWithFormat:@"performAnswerCallAction: fulfilled answer but no matching session was found; callUUID=%@ actionUUID=%@", action.callUUID, action.UUID]];
+    }
     // Defer the answer callback until didActivateAudioSession so that JsSIP's gUM
     // runs only after the audio session is fully active and owned by CallKit.
     [self.activeCalls[sessionId][@"pendingActivateAudioSessionEmits"] addObject:@{@"uuid": action.UUID.UUIDString, @"type": @"answer"}];
@@ -1421,13 +1476,23 @@ NSString* const KEY_VOIP_PUSH_TOKEN = @"PK_deviceToken";
     UIApplication *app = [UIApplication sharedApplication];
     bgTask = [app beginBackgroundTaskWithExpirationHandler:^{
         // Have iOS kill the background task after 30s, we don't want this to run
+        [self logMessage:[NSString stringWithFormat:@"performAnswerCallAction: iOS expired the answer background task; sessionId=%@", sessionId]];
         [self _endBackgroundTask];
     }];
 
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(29 * NSEC_PER_SEC)), dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-        [self logMessage:@"29 seconds elapsed, ending background task"];
+        [self logMessage:[NSString stringWithFormat:@"performAnswerCallAction: ending answer background task after 29 seconds; sessionId=%@", sessionId]];
         [self _endBackgroundTask];
     });
+}
+
+- (void)provider:(CXProvider *)provider timedOutPerformingAction:(CXAction *)action
+{
+    if ([action isKindOfClass:[CXAnswerCallAction class]]) {
+        CXAnswerCallAction *answerAction = (CXAnswerCallAction *)action;
+        NSString *sessionId = [self sessionIdForUUID:answerAction.callUUID];
+        [self logMessage:[NSString stringWithFormat:@"CallKit timed out performing answer; sessionId=%@ callUUID=%@ actionUUID=%@", sessionId, answerAction.callUUID, answerAction.UUID]];
+    }
 }
 
 - (void)provider:(CXProvider *)provider performEndCallAction:(CXEndCallAction *)action
@@ -1441,6 +1506,9 @@ NSString* const KEY_VOIP_PUSH_TOKEN = @"PK_deviceToken";
         return;
     }
     CXCall *call = [self callForSessionId:sessionId];
+    if ([self _hasPendingAnswerEmitForSessionId:sessionId]) {
+        [self logMessage:[NSString stringWithFormat:@"performEndCallAction: call ended with answer still awaiting audio activation; sessionId=%@ callUUID=%@", sessionId, action.callUUID]];
+    }
     self.activeCalls[sessionId][@"pendingEnd"] = @YES;
     self.activeCalls[sessionId][@"pendingAnswer"] = @NO;
     [self _settleAnswerWaitersForSessionId:sessionId errorMessage:ANSWER_ERROR_CALL_ENDED];
@@ -1483,6 +1551,7 @@ NSString* const KEY_VOIP_PUSH_TOKEN = @"PK_deviceToken";
             }
         } else {
             if ([callbackIds[@"reject"] count] == 0) {
+                [self logMessage:[NSString stringWithFormat:@"performEndCallAction: call ended before connection; queuing reject until a JavaScript listener registers; sessionId=%@", sessionId]];
                 // Snapshot the payload before teardown removes the active call.
                 NSMutableDictionary *pendingResponse = [@{
                     @"type": PENDING_RESPONSE_REJECT,
@@ -1491,6 +1560,7 @@ NSString* const KEY_VOIP_PUSH_TOKEN = @"PK_deviceToken";
                 pendingResponse[@"callData"] = [self.activeCalls[sessionId][@"callData"] copy];
                 [pendingCallResponses addObject:pendingResponse];
             } else {
+                [self logMessage:[NSString stringWithFormat:@"performEndCallAction: call ended before connection; sending reject to JavaScript; sessionId=%@", sessionId]];
                 [self triggerCordovaEventForCallResponse:@"reject" sessionId:sessionId];
             }
             // Resolve the programmatic endCall promise immediately — didDeactivateAudioSession
@@ -1505,6 +1575,7 @@ NSString* const KEY_VOIP_PUSH_TOKEN = @"PK_deviceToken";
         // Race: CallKit can invoke performEndCallAction after the call has already disappeared
         // (e.g. near-simultaneous SIP/CallKit teardown). If this was a programmatic endCall,
         // resolve it now so JS does not wait indefinitely.
+        [self logMessage:[NSString stringWithFormat:@"performEndCallAction: call no longer visible to CallKit and answer audio not ready; clearing sessionId=%@", sessionId]];
         if (self.activeCalls[sessionId][@"callbackMap"][action.UUID.UUIDString]) {
             [self resolveCommandForSessionId:sessionId actionUUIDString:action.UUID.UUIDString];
         }
@@ -1649,17 +1720,18 @@ NSString* const KEY_VOIP_PUSH_TOKEN = @"PK_deviceToken";
 
 // Internal method that can be called from within the plugin
 - (BOOL)_dismissRingingCall:(NSString *)sessionId {
-    [self logMessage:@"_dismissRingingCall"];
-
     if (![sessionId isKindOfClass:[NSString class]] || sessionId.length == 0) {
+        [self logMessage:@"dismissRingingCall: ignoring dismiss with missing or invalid sessionId"];
         return NO;
     }
     CXCall *call = [self callForSessionId:sessionId];
     if ([self.activeCalls[sessionId][@"answerActivationCompleted"] boolValue]) {
+        [self logMessage:[NSString stringWithFormat:@"dismissRingingCall: ignoring dismiss because answer audio is already ready; sessionId=%@", sessionId]];
         return NO;
     }
     if ((call && !call.hasConnected) || (!call && [self.activeCalls[sessionId][@"reportSucceeded"] boolValue])) {
         NSUUID *callUUID = call.UUID ?: self.activeCalls[sessionId][@"callUUID"];
+        [self logMessage:[NSString stringWithFormat:@"dismissRingingCall: ending unanswered incoming call; sessionId=%@ callUUID=%@", sessionId, callUUID]];
         [self.provider reportCallWithUUID:callUUID endedAtDate:nil reason:CXCallEndedReasonRemoteEnded];
         [self rejectPendingCommandsForSessionId:sessionId];
         [self _removeEndedCallForSessionId:sessionId];
@@ -1676,9 +1748,11 @@ NSString* const KEY_VOIP_PUSH_TOKEN = @"PK_deviceToken";
         return YES;
     }
     if (!self.activeCalls[sessionId] && !call) {
+        [self logMessage:[NSString stringWithFormat:@"dismissRingingCall: no known call; recording dismiss to block a later push or answer; sessionId=%@", sessionId]];
         [self.endedSessionIds addObject:sessionId];
         return YES;
     }
+    [self logMessage:[NSString stringWithFormat:@"dismissRingingCall: ignoring dismiss because call is already connected; sessionId=%@", sessionId]];
     return NO;
 }
 
@@ -1698,6 +1772,7 @@ NSString* const KEY_VOIP_PUSH_TOKEN = @"PK_deviceToken";
             return;
         }
         [self.provider reportCallWithUUID:dummyUUID endedAtDate:nil reason:CXCallEndedReasonFailed];
+        [self logMessage:[NSString stringWithFormat:@"discarded VoIP push: reported and ended dummy CallKit call; callUUID=%@", dummyUUID]];
     }];
 }
 
@@ -1922,8 +1997,9 @@ NSString* const KEY_VOIP_PUSH_TOKEN = @"PK_deviceToken";
     [[RTCAudioSession sharedInstance] removeDelegate:self];
 }
 
-- (void)onReset;
+- (void)onReset
 {
+    self.logCallbackId = nil;
     [super onReset];
 }
 
@@ -1993,7 +2069,7 @@ NSString* const KEY_VOIP_PUSH_TOKEN = @"PK_deviceToken";
 
     // guard against empty, nil, or non-dictionary data payload
     if (!data || ![data isKindOfClass:[NSDictionary class]] || data.count == 0) {
-        [self logMessage:@"didReceiveIncomingPush: data is empty, discarding as dummy call"];
+        [self logMessage:@"didReceiveIncomingPush: data is missing, empty, or not a dictionary; reporting dummy call"];
         [self _reportAndEndDummyCall];
         completion();
         return;
@@ -2001,7 +2077,7 @@ NSString* const KEY_VOIP_PUSH_TOKEN = @"PK_deviceToken";
 
     NSString *payloadString = data[@"payload"];
     if (![payloadString isKindOfClass:[NSString class]] || payloadString.length == 0) {
-        [self logMessage:@"didReceiveIncomingPush: data has no payload key, discarding as dummy call"];
+        [self logMessage:@"didReceiveIncomingPush: payload is missing, empty, or not a string; reporting dummy call"];
         [self _reportAndEndDummyCall];
         completion();
         return;
@@ -2015,7 +2091,7 @@ NSString* const KEY_VOIP_PUSH_TOKEN = @"PK_deviceToken";
     NSData *payloadJsonData = [payloadString dataUsingEncoding:NSUTF8StringEncoding];
     NSDictionary *payloadObj = [NSJSONSerialization JSONObjectWithData:payloadJsonData options:0 error:&error];
     if (error || ![payloadObj isKindOfClass:[NSDictionary class]]) {
-        [self logMessage:[NSString stringWithFormat:@"Error parsing payload JSON: %@", error]];
+        [self logMessage:[NSString stringWithFormat:@"didReceiveIncomingPush: payload is not a valid JSON object; reporting dummy call; error=%@", error]];
         [self _reportAndEndDummyCall];
         completion();
         return;
@@ -2050,19 +2126,26 @@ NSString* const KEY_VOIP_PUSH_TOKEN = @"PK_deviceToken";
     callBackUrl = [payloadObj valueForKey:@"callback_url"];
     NSString *Type = [payloadObj valueForKey:@"type"];
     NSString *callData = [[NSString alloc] initWithData:payloadJsonData encoding:NSUTF8StringEncoding];
-    if ([self callForSessionId:sessionId] || [self.activeCalls[sessionId][@"reportInFlight"] boolValue] || [self.activeCalls[sessionId][@"reportSucceeded"] boolValue]) {
+    CXCall *observedCall = [self callForSessionId:sessionId];
+    BOOL reportInFlight = [self.activeCalls[sessionId][@"reportInFlight"] boolValue];
+    BOOL reportSucceeded = [self.activeCalls[sessionId][@"reportSucceeded"] boolValue];
+    if (observedCall || reportInFlight || reportSucceeded) {
         // Already known to CallKit (e.g. answered with answerCall before this push): keep that call. PushKit still
         // requires reporting an incoming call; reporting the existing UUID fails with CallUUIDAlreadyExists.
-        [self logMessage:[NSString stringWithFormat:@"didReceiveIncomingPush: call already reported for sessionId %@, keeping it", sessionId]];
+        NSUUID *callUUID = self.activeCalls[sessionId][@"callUUID"];
+        [self logMessage:[NSString stringWithFormat:@"didReceiveIncomingPush: keeping existing call and re-reporting same UUID; sessionId=%@ callUUID=%@ observed=%d connected=%d reportInFlight=%d reportSucceeded=%d",
+            sessionId, callUUID, observedCall != nil, observedCall.hasConnected, reportInFlight, reportSucceeded]];
         if (!self.activeCalls[sessionId][@"callData"]) {
             self.activeCalls[sessionId][@"callData"] = callData;
         }
         CXCallUpdate *callUpdate = [[CXCallUpdate alloc] init];
         callUpdate.remoteHandle = [[CXHandle alloc] initWithType:CXHandleTypePhoneNumber value:callId ?: from ?: @"Unknown"];
         callUpdate.localizedCallerName = from;
-        [self.provider reportNewIncomingCallWithUUID:self.activeCalls[sessionId][@"callUUID"] update:callUpdate completion:^(NSError * _Nullable error) {
+        [self.provider reportNewIncomingCallWithUUID:callUUID update:callUpdate completion:^(NSError * _Nullable error) {
             if (error != nil) {
-                [self logMessage:[NSString stringWithFormat:@"didReceiveIncomingPush: re-report for sessionId %@: %@", sessionId, error.localizedDescription]];
+                [self logMessage:[NSString stringWithFormat:@"didReceiveIncomingPush: CallKit rejected re-report; keeping existing call; sessionId=%@ callUUID=%@ error=%@", sessionId, callUUID, error]];
+            } else {
+                [self logMessage:[NSString stringWithFormat:@"didReceiveIncomingPush: CallKit accepted re-report; sessionId=%@ callUUID=%@", sessionId, callUUID]];
             }
         }];
     } else {
@@ -2070,6 +2153,7 @@ NSString* const KEY_VOIP_PUSH_TOKEN = @"PK_deviceToken";
         self.activeCalls[sessionId] = [self newActiveCallEntryWithUUID:[[NSUUID alloc] init]];
         self.activeCalls[sessionId][@"callData"] = callData;
 
+        [self logMessage:[NSString stringWithFormat:@"didReceiveIncomingPush: starting new incoming call; sessionId=%@ callUUID=%@", sessionId, self.activeCalls[sessionId][@"callUUID"]]];
         [self receiveCall:newCommand];
     }
 
@@ -2080,11 +2164,13 @@ NSString* const KEY_VOIP_PUSH_TOKEN = @"PK_deviceToken";
         [results setObject:dataString forKey:@"extra"];
         CDVPluginResult* pluginResult = [CDVPluginResult resultWithStatus:CDVCommandStatus_OK messageAsDictionary:results];
         [pluginResult setKeepCallback:[NSNumber numberWithBool:YES]];
+        [self logMessage:[NSString stringWithFormat:@"didReceiveIncomingPush: %@; sessionId=%@",
+            self.VoIPPushCallbackId.length ? @"sending push payload to JavaScript" : @"no JavaScript push callback registered", sessionId]];
         [self.commandDelegate sendPluginResult:pluginResult callbackId:self.VoIPPushCallbackId];
         completion();
     }
     @catch (NSException *exception) {
-        [self logMessage:[NSString stringWithFormat:@"error: %@", exception.reason]];
+        [self logMessage:[NSString stringWithFormat:@"didReceiveIncomingPush: failed to forward push payload; sessionId=%@ error=%@", sessionId, exception.reason]];
         CDVPluginResult* pluginResult = [CDVPluginResult resultWithStatus:CDVCommandStatus_ERROR messageAsString:exception.reason];
         [pluginResult setKeepCallback:[NSNumber numberWithBool:YES]];
         [self.commandDelegate sendPluginResult:pluginResult callbackId:self.VoIPPushCallbackId];
@@ -2126,5 +2212,50 @@ NSString* const KEY_VOIP_PUSH_TOKEN = @"PK_deviceToken";
 - (void)logMessage:(NSString *)message
 {
     NSLog(@"[CordovaCall]: %@", message);
+
+    NSString *line = [message copy] ?: @"(null)";
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (self.logCallbackId) {
+            [self sendLogMessage:line];
+            return;
+        }
+        if (!self.pendingLogMessages) {
+            self.pendingLogMessages = [NSMutableArray new];
+        }
+        if (self.pendingLogMessages.count == MAX_PENDING_LOG_MESSAGES) {
+            [self.pendingLogMessages removeObjectAtIndex:0];
+            self.droppedLogMessageCount++;
+        }
+        [self.pendingLogMessages addObject:line];
+    });
+}
+
+- (void)registerLogListener:(CDVInvokedUrlCommand *)command
+{
+    if (self.logCallbackId) {
+        CDVPluginResult *result = [CDVPluginResult resultWithStatus:CDVCommandStatus_ERROR
+                                                   messageAsString:@"CallKit log listener is already registered"];
+        [self.commandDelegate sendPluginResult:result callbackId:command.callbackId];
+        return;
+    }
+
+    self.logCallbackId = command.callbackId;
+    if (self.droppedLogMessageCount > 0) {
+        [self sendLogMessage:[NSString stringWithFormat:@"%lu earlier messages exceeded the JavaScript log buffer; see the native log",
+            (unsigned long)self.droppedLogMessageCount]];
+        self.droppedLogMessageCount = 0;
+    }
+    for (NSString *line in self.pendingLogMessages) {
+        [self sendLogMessage:line];
+    }
+    self.pendingLogMessages = nil;
+}
+
+- (void)sendLogMessage:(NSString *)line
+{
+    NSString *prefixedLine = [NSString stringWithFormat:@"[CordovaCall]: %@", line];
+    CDVPluginResult *result = [CDVPluginResult resultWithStatus:CDVCommandStatus_OK messageAsString:prefixedLine];
+    [result setKeepCallbackAsBool:YES];
+    [self.commandDelegate sendPluginResult:result callbackId:self.logCallbackId];
 }
 @end
