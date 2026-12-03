@@ -3,7 +3,7 @@ var exec = require('cordova/exec');
 if (require('cordova').platformId === 'ios') {
   document.addEventListener('deviceready', function () {
     exec(function (message) {
-      console.log(message);
+      console.debug(message);
     }, function (error) {
       console.error("Could not register CallKit log listener:", error);
     }, "CordovaCall", "registerLogListener", []);

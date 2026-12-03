@@ -60,7 +60,7 @@ They report and immediately end a dummy call to satisfy PushKit's incoming-call 
 # iOS: logging
 
 On iOS the plugin logs to `NSLog` immediately and automatically registers a persistent Cordova
-callback on `deviceready` to forward the same messages to the app's `console.log` with the
+callback on `deviceready` to forward the same messages to the app's `console.debug` with the
 `[CordovaCall]:` prefix. It replays up to 500 buffered messages in order before forwarding live
 messages, including after a WebView reload.
 If the buffer fills, the console reports how many earlier messages remain only in the native log.
