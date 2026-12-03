@@ -2126,5 +2126,28 @@ NSString* const KEY_VOIP_PUSH_TOKEN = @"PK_deviceToken";
 - (void)logMessage:(NSString *)message
 {
     NSLog(@"[CordovaCall]: %@", message);
+
+    NSString *logMessage = [message copy] ?: @"(null)";
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (![self.webView isKindOfClass:[WKWebView class]]) {
+            return; // The native log is still available when there is no WebView.
+        }
+
+        NSError *error = nil;
+        NSData *data = [NSJSONSerialization dataWithJSONObject:@[logMessage] options:0 error:&error];
+        if (!data) {
+            NSLog(@"[CordovaCall]: Could not encode console message: %@", error);
+            return;
+        }
+
+        NSString *arguments = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+        NSString *script = [NSString stringWithFormat:@"console.log(%@[0]);", arguments];
+        WKWebView *webView = (WKWebView *)self.webView;
+        [webView evaluateJavaScript:script completionHandler:^(id result, NSError *evaluationError) {
+            if (evaluationError) {
+                NSLog(@"[CordovaCall]: Could not write to JavaScript console: %@", evaluationError);
+            }
+        }];
+    });
 }
 @end

@@ -57,6 +57,12 @@ queued hangup remains pending.
 Delayed VoIP pushes for ended sessions are discarded without ringing or forwarding their stale payload to JavaScript.
 They report and immediately end a dummy call to satisfy PushKit's incoming-call reporting requirement.
 
+# iOS: logging
+
+The plugin's native log messages also go to the app's `console.log` when the WebView is available.
+Messages are not redacted and can contain push tokens and notification data. Do not send this console
+output to remote collectors or route it back into `CordovaCall.log`.
+
 # Lifecycle regression tests
 
 On macOS with Xcode command-line tools, run `python3 tests/test_ios_call_lifecycle.py -v`.

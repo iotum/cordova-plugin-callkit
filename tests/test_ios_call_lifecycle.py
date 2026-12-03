@@ -12,6 +12,7 @@ SOURCE = ROOT / "src/ios/CordovaCall.m"
 
 PREAMBLE = r"""
 #import <Foundation/Foundation.h>
+#import <JavaScriptCore/JavaScriptCore.h>
 #import <dispatch/dispatch.h>
 
 enum { CDVCommandStatus_OK = 1, CDVCommandStatus_ERROR = 9 };
@@ -210,6 +211,18 @@ typedef NSString *PKPushType;
 @implementation PKPushPayload
 @end
 
+@interface WKWebView : NSObject
+@property NSString *script;
+- (void)evaluateJavaScript:(NSString *)script completionHandler:(void (^)(id, NSError *))completion;
+@end
+@implementation WKWebView
+- (void)evaluateJavaScript:(NSString *)script completionHandler:(void (^)(id, NSError *))completion {
+    NSAssert(NSThread.isMainThread, @"WebView evaluation must run on the main thread");
+    self.script = script;
+    completion(nil, nil);
+}
+@end
+
 @interface CordovaCall : NSObject
 @property NSMutableDictionary *activeCalls;
 @property NSMutableSet *endedSessionIds;
@@ -217,6 +230,7 @@ typedef NSString *PKPushType;
 @property FakeDelegate *commandDelegate;
 @property NSString *VoIPPushClassName, *VoIPPushMethodName, *VoIPPushCallbackId;
 @property CXCall *observedCall;
+@property WKWebView *webView;
 - (void)logMessage:(NSString *)message;
 - (void)stopKeepAlive:(CDVInvokedUrlCommand *)command;
 - (void)setupAudioSession;
@@ -235,7 +249,6 @@ typedef NSString *PKPushType;
     self.callController = self.provider; self.commandDelegate = [FakeDelegate new];
     self.VoIPPushCallbackId = @"push"; return self;
 }
-- (void)logMessage:(NSString *)message {}
 - (void)stopKeepAlive:(CDVInvokedUrlCommand *)command {}
 - (void)setupAudioSession {}
 - (void)_endBackgroundTask {}
@@ -1033,6 +1046,23 @@ int main(int argc, const char *argv[]) {
             check([p.commandDelegate.results[@"first"] status] == expected, @"preserve connected/outgoing result");
             check(p.provider.reports.count == 0, @"no new report");
             check(p.provider.transactions.count == 0, @"no answer transaction");
+        } else if ([scenario isEqual:@"console-log"]) {
+            NSRunLoop *runLoop = [NSRunLoop currentRunLoop];
+            p.webView = [WKWebView new];
+            NSString *message = @"\"]; logged.push('unexpected'); // \\\n\t caf\u00e9 \u2028 \u2029";
+            dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+                [p logMessage:message];
+            });
+            NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:2];
+            while (!p.webView.script && [deadline timeIntervalSinceNow] > 0) {
+                [runLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+            }
+            check(p.webView.script != nil, @"log message reaches WebView");
+            JSContext *context = [JSContext new];
+            [context evaluateScript:@"var logged = []; var console = { log: function (message) { logged.push(message); } };"];
+            [context evaluateScript:p.webView.script];
+            check(!context.exception && [[context[@"logged"] toArray] isEqualToArray:@[message]],
+                @"console receives exactly the original message");
         } else {
             check(NO, @"unknown scenario");
         }
@@ -1066,6 +1096,7 @@ METHODS = [
     "_reportAndEndDummyCall",
     "newActiveCallEntryWithUUID:",
     "didReceiveIncomingPushWithPayload:",
+    "logMessage:",
 ]
 
 
@@ -1090,12 +1121,15 @@ class IOSCallLifecycleTests(unittest.TestCase):
         harness.write_text(PREAMBLE + "\n".join(methods) + "\n@end\n" + TESTS)
         subprocess.run(
             ["xcrun", "clang", "-fobjc-arc", "-fblocks", "-Werror",
-             "-framework", "Foundation", str(harness), "-o", str(cls.binary)],
+             "-framework", "Foundation", "-framework", "JavaScriptCore", str(harness), "-o", str(cls.binary)],
             check=True,
         )
 
     def test_report_answer_retry(self):
         self.run_scenario("report-answer-retry")
+
+    def test_console_log_preserves_message(self):
+        self.run_scenario("console-log")
 
     def test_report_failure(self):
         self.run_scenario("report-failure")
