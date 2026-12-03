@@ -1088,8 +1088,10 @@ int main(int argc, const char *argv[]) {
             [p logMessage:@"live line"];
             drainMainQueue();
             NSArray<CDVPluginResult *> *logs = p.commandDelegate.resultHistory[@"logs"];
-            check([[logs valueForKey:@"value"] isEqualToArray:@[message, @"second cold-start line", @"live line"]],
-                @"listener receives original cold-start and live lines in order");
+            check([[logs valueForKey:@"value"] isEqualToArray:@[
+                [@"[CordovaCall]: " stringByAppendingString:message],
+                @"[CordovaCall]: second cold-start line", @"[CordovaCall]: live line"]],
+                @"listener receives prefixed cold-start and live lines in order");
             for (CDVPluginResult *result in logs) {
                 check(result.status == CDVCommandStatus_OK && result.keepsCallback, @"log result keeps callback open");
             }
@@ -1099,8 +1101,18 @@ int main(int argc, const char *argv[]) {
             [p registerLogListener:[[CDVInvokedUrlCommand alloc] initWithArguments:@[]
                 callbackId:@"new-logs" className:@"" methodName:@""]];
             check(logs.count == 3, @"no logs go to the old listener after reset");
-            check([[p.commandDelegate.resultHistory[@"new-logs"] valueForKey:@"value"] isEqualToArray:@[@"line during reload"]],
+            check([[p.commandDelegate.resultHistory[@"new-logs"] valueForKey:@"value"] isEqualToArray:@[@"[CordovaCall]: line during reload"]],
                 @"new listener receives unread lines without replaying prior deliveries");
+        } else if ([scenario isEqual:@"console-log-overflow"]) {
+            for (NSUInteger i = 0; i <= MAX_PENDING_LOG_MESSAGES; i++) {
+                [p logMessage:[NSString stringWithFormat:@"line %lu", (unsigned long)i]];
+            }
+            drainMainQueue();
+            [p registerLogListener:[[CDVInvokedUrlCommand alloc] initWithArguments:@[]
+                callbackId:@"logs" className:@"" methodName:@""]];
+            NSArray *lines = [p.commandDelegate.resultHistory[@"logs"] valueForKey:@"value"];
+            check([lines.firstObject isEqual:@"[CordovaCall]: 1 earlier messages exceeded the JavaScript log buffer; see the native log"],
+                @"the overflow notice has exactly one prefix");
         } else {
             check(NO, @"unknown scenario");
         }
@@ -1171,6 +1183,9 @@ class IOSCallLifecycleTests(unittest.TestCase):
 
     def test_console_log_replays_startup_and_forwards_live_messages(self):
         self.run_scenario("console-log")
+
+    def test_console_log_prefixes_overflow_notice_once(self):
+        self.run_scenario("console-log-overflow")
 
     def test_report_failure(self):
         self.run_scenario("report-failure")

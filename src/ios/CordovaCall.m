@@ -2241,7 +2241,7 @@ NSString* const KEY_VOIP_PUSH_TOKEN = @"PK_deviceToken";
 
     self.logCallbackId = command.callbackId;
     if (self.droppedLogMessageCount > 0) {
-        [self sendLogMessage:[NSString stringWithFormat:@"[CordovaCall]: %lu earlier messages exceeded the JavaScript log buffer; see the native log",
+        [self sendLogMessage:[NSString stringWithFormat:@"%lu earlier messages exceeded the JavaScript log buffer; see the native log",
             (unsigned long)self.droppedLogMessageCount]];
         self.droppedLogMessageCount = 0;
     }
@@ -2253,7 +2253,8 @@ NSString* const KEY_VOIP_PUSH_TOKEN = @"PK_deviceToken";
 
 - (void)sendLogMessage:(NSString *)line
 {
-    CDVPluginResult *result = [CDVPluginResult resultWithStatus:CDVCommandStatus_OK messageAsString:line];
+    NSString *prefixedLine = [NSString stringWithFormat:@"[CordovaCall]: %@", line];
+    CDVPluginResult *result = [CDVPluginResult resultWithStatus:CDVCommandStatus_OK messageAsString:prefixedLine];
     [result setKeepCallbackAsBool:YES];
     [self.commandDelegate sendPluginResult:result callbackId:self.logCallbackId];
 }
