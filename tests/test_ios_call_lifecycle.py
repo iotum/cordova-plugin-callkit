@@ -285,7 +285,13 @@ typedef NSString *PKPushType;
     return nil;
 }
 - (CXCall *)callForSessionId:(NSString *)sessionId { return self.observedCall; }
-- (CXCall *)callForUUID:(NSUUID *)uuid { return self.observedCall; }
+- (CXCall *)callForUUID:(NSUUID *)uuid {
+    if (!uuid) return nil;
+    for (CXCall *call in self.callController.callObserver.calls) {
+        if ([call.UUID isEqual:uuid]) return call;
+    }
+    return nil;
+}
 """
 
 TESTS = r"""
