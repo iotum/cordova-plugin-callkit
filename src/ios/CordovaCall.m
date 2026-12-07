@@ -74,6 +74,12 @@ NSString* const KEY_VOIP_PUSH_TOKEN = @"PK_deviceToken";
     self.callController = [[CXCallController alloc] init];
     self.activeCalls = [[NSMutableDictionary alloc] init];
     self.endedSessionIds = [[NSMutableSet alloc] init];
+    // No calls of ours exist yet, so every live call is from another app.
+    self.otherAppCallUUIDs = [[NSMutableSet alloc] init];
+    for (CXCall *call in self.callController.callObserver.calls) {
+        if (!call.hasEnded) [self.otherAppCallUUIDs addObject:call.UUID];
+    }
+    [self.callController.callObserver setDelegate:self queue:nil];
     [[RTCAudioSession sharedInstance] addDelegate:self];
     //initialize callback dictionary
     callbackIds = [[NSMutableDictionary alloc]initWithCapacity:5];
@@ -1667,7 +1673,60 @@ NSString* const KEY_VOIP_PUSH_TOKEN = @"PK_deviceToken";
     }
     NSString *pendingEmitKey = isOnHold ? @"pendingDeactivateAudioSessionEmits" : @"pendingActivateAudioSessionEmits";
     [self.activeCalls[sessionId][pendingEmitKey] addObject:@{@"uuid": action.UUID.UUIDString, @"type": isOnHold ? @"hold" : @"unhold"}];
+    // Holds from CallKit (e.g. "Hold & Accept" for another app's call) are resumed when that call ends;
+    // holds requested by JS are left for JS to resume.
+    BOOL programmatic = self.activeCalls[sessionId][@"callbackMap"][action.UUID.UUIDString] != nil;
+    self.activeCalls[sessionId][@"resumeAfterOtherAppCallEnds"] = @(isOnHold && !programmatic);
     [action fulfill];
+}
+
+// CXCallObserverDelegate. CallKit never unholds our call when another app's call ends, so do it here.
+- (void)callObserver:(CXCallObserver *)callObserver callChanged:(CXCall *)call
+{
+    // Our calls are in activeCalls before CallKit sees them, so an unknown live call belongs to another app.
+    if (!call.hasEnded) {
+        if (![self sessionIdForUUID:call.UUID]) [self.otherAppCallUUIDs addObject:call.UUID];
+        return;
+    }
+    if (![self.otherAppCallUUIDs containsObject:call.UUID]) return;
+    [self.otherAppCallUUIDs removeObject:call.UUID];
+    [self logMessage:[NSString stringWithFormat:@"callObserver: other app's call ended; callUUID=%@", call.UUID.UUIDString]];
+    [self _resumeCallHeldForOtherAppCall];
+}
+
+- (void)_resumeCallHeldForOtherAppCall
+{
+    NSString *heldSessionId = nil;
+    NSUUID *heldCallUUID = nil;
+    for (CXCall *observedCall in self.callController.callObserver.calls) {
+        if (observedCall.hasEnded) continue;
+        NSString *sessionId = [self sessionIdForUUID:observedCall.UUID];
+        if (!observedCall.isOnHold) {
+            [self logMessage:[NSString stringWithFormat:@"callObserver: not resuming held call; another call is still active; callUUID=%@ sessionId=%@", observedCall.UUID.UUIDString, sessionId]];
+            return;
+        }
+        if (sessionId && [self.activeCalls[sessionId][@"resumeAfterOtherAppCallEnds"] boolValue]) {
+            if (heldSessionId) {
+                [self logMessage:@"callObserver: not resuming; more than one call was held by CallKit"];
+                return;
+            }
+            heldSessionId = sessionId;
+            heldCallUUID = observedCall.UUID;
+        }
+    }
+    if (!heldSessionId) return;
+
+    [self logMessage:[NSString stringWithFormat:@"callObserver: resuming call held by CallKit; sessionId=%@", heldSessionId]];
+    self.activeCalls[heldSessionId][@"resumeAfterOtherAppCallEnds"] = @NO;
+    CXSetHeldCallAction *unholdAction = [[CXSetHeldCallAction alloc] initWithCallUUID:heldCallUUID onHold:NO];
+    CXTransaction *transaction = [[CXTransaction alloc] initWithAction:unholdAction];
+    // Not in callbackMap, so performSetHeldCallAction treats it as UI-initiated and emits "unhold" to JS
+    // after didActivateAudioSession.
+    [self.callController requestTransaction:transaction completion:^(NSError * _Nullable error) {
+        if (error != nil) {
+            [self logMessage:[NSString stringWithFormat:@"callObserver: resume failed; sessionId=%@ error=%@", heldSessionId, error.localizedDescription]];
+        }
+    }];
 }
 
 - (void)provider:(CXProvider *)provider performSetGroupCallAction:(CXSetGroupCallAction *)action

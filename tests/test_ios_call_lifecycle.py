@@ -97,7 +97,7 @@ NSUInteger bgTask;
 
 @interface CXCall : NSObject
 @property NSUUID *UUID;
-@property BOOL hasEnded, hasConnected, isOutgoing;
+@property BOOL hasEnded, hasConnected, isOutgoing, isOnHold;
 @end
 @implementation CXCall
 @end
@@ -146,6 +146,16 @@ NSUInteger bgTask;
 @implementation CXEndCallAction
 @end
 
+@interface CXSetHeldCallAction : CXAnswerCallAction
+@property BOOL onHold;
+- (instancetype)initWithCallUUID:(NSUUID *)uuid onHold:(BOOL)onHold;
+@end
+@implementation CXSetHeldCallAction
+- (instancetype)initWithCallUUID:(NSUUID *)uuid onHold:(BOOL)onHold {
+    self = [super initWithCallUUID:uuid]; self.onHold = onHold; return self;
+}
+@end
+
 @interface CXTransaction : NSObject
 @property CXAnswerCallAction *action;
 - (instancetype)initWithAction:(CXAnswerCallAction *)action;
@@ -192,6 +202,7 @@ NSUInteger bgTask;
 }
 @end
 @compatibility_alias CXProvider FakeCallKit;
+@compatibility_alias CXCallObserver FakeCallKit;
 
 @interface FakeDelegate : NSObject
 @property NSMutableDictionary<NSString *, CDVPluginResult *> *results;
@@ -231,6 +242,7 @@ typedef NSString *PKPushType;
 @interface CordovaCall : FakePlugin
 @property NSMutableDictionary *activeCalls;
 @property NSMutableSet *endedSessionIds;
+@property NSMutableSet<NSUUID *> *otherAppCallUUIDs;
 @property FakeCallKit *provider, *callController;
 @property FakeDelegate *commandDelegate;
 @property NSString *VoIPPushClassName, *VoIPPushMethodName, *VoIPPushCallbackId;
@@ -246,6 +258,7 @@ typedef NSString *PKPushType;
 - (void)teardownAudioSession;
 - (NSString *)sessionIdForUUID:(NSUUID *)uuid;
 - (CXCall *)callForSessionId:(NSString *)sessionId;
+- (CXCall *)callForUUID:(NSUUID *)uuid;
 - (void)rejectPendingCommandsForSessionId:(NSString *)sessionId;
 - (void)triggerCordovaEventForCallResponse:(NSString *)type sessionId:(NSString *)sessionId;
 - (void)sendCordovaEventForCallResponse:(NSString *)type callData:(NSString *)callData;
@@ -253,7 +266,8 @@ typedef NSString *PKPushType;
 @implementation CordovaCall
 - (instancetype)init {
     self = [super init]; self.activeCalls = [NSMutableDictionary new];
-    self.endedSessionIds = [NSMutableSet new]; self.provider = [FakeCallKit new];
+    self.endedSessionIds = [NSMutableSet new]; self.otherAppCallUUIDs = [NSMutableSet new];
+    self.provider = [FakeCallKit new];
     self.callController = self.provider; self.commandDelegate = [FakeDelegate new];
     self.VoIPPushCallbackId = @"push"; return self;
 }
@@ -268,6 +282,7 @@ typedef NSString *PKPushType;
     return nil;
 }
 - (CXCall *)callForSessionId:(NSString *)sessionId { return self.observedCall; }
+- (CXCall *)callForUUID:(NSUUID *)uuid { return self.observedCall; }
 """
 
 TESTS = r"""
@@ -292,6 +307,19 @@ static void receive(CordovaCall *plugin, NSString *callbackId) {
     [plugin receiveCall:[[CDVInvokedUrlCommand alloc]
         initWithArguments:@[@"Caller", @"123", @"session"]
         callbackId:callbackId className:@"" methodName:@""]];
+}
+static CXCall *observedCall(NSUUID *uuid, BOOL onHold) {
+    CXCall *call = [CXCall new]; call.UUID = uuid; call.hasConnected = YES; call.isOnHold = onHold; return call;
+}
+static void setHeld(CordovaCall *p, NSUUID *callUUID, BOOL onHold, NSString *callbackId) {
+    CXSetHeldCallAction *action = [[CXSetHeldCallAction alloc] initWithCallUUID:callUUID onHold:onHold];
+    NSString *sessionId = [p sessionIdForUUID:callUUID];
+    if (callbackId) {
+        p.activeCalls[sessionId][@"callbackMap"][action.UUID.UUIDString] =
+            [@{@"callbackId": callbackId, @"event": onHold ? @"hold" : @"unhold"} mutableCopy];
+    }
+    [p provider:p.provider performSetHeldCallAction:action];
+    check(action.fulfilled, @"held action fulfilled");
 }
 static PKPushPayload *push(void) {
     PKPushPayload *payload = [PKPushPayload new];
@@ -1076,6 +1104,47 @@ int main(int argc, const char *argv[]) {
             check([p.commandDelegate.results[@"first"] status] == expected, @"preserve connected/outgoing result");
             check(p.provider.reports.count == 0, @"no new report");
             check(p.provider.transactions.count == 0, @"no answer transaction");
+        } else if ([scenario isEqual:@"resume-after-other-app-call"]) {
+            NSUUID *ours = [NSUUID UUID];
+            p.activeCalls[@"session"] = [p newActiveCallEntryWithUUID:ours];
+            CXCall *other = observedCall([NSUUID UUID], NO);
+            [p callObserver:p.callController callChanged:other];
+            setHeld(p, ours, YES, nil);
+            other.hasEnded = YES;
+            p.provider.calls = @[observedCall(ours, YES), other];
+            [p callObserver:p.callController callChanged:other];
+            check(p.provider.transactions.count == 1, @"resume requested once");
+            CXSetHeldCallAction *resume = (id)[p.provider.transactions[0] action];
+            check([resume isKindOfClass:[CXSetHeldCallAction class]] && !resume.onHold, @"unhold action");
+            check([resume.callUUID isEqual:ours], @"unholds our call");
+            [p callObserver:p.callController callChanged:other];
+            check(p.provider.transactions.count == 1, @"repeated end notification ignored");
+            callbackIds[@"unhold"] = [NSMutableArray new];
+            [p registerEvent:[[CDVInvokedUrlCommand alloc] initWithArguments:@[@"unhold"]
+                callbackId:@"unhold-listener" className:@"" methodName:@""]];
+            [p provider:p.provider performSetHeldCallAction:resume];
+            check(!p.commandDelegate.results[@"unhold-listener"], @"unhold waits for audio activation");
+            [p provider:p.provider didActivateAudioSession:[AVAudioSession sharedInstance]];
+            check([p.commandDelegate.results[@"unhold-listener"].value[@"sessionId"] isEqual:@"session"],
+                @"JS receives unhold event");
+        } else if ([scenario isEqual:@"no-resume-after-other-app-call"]) {
+            for (NSString *variant in @[@"js-hold", @"other-call-active", @"own-call-ended"]) {
+                p = [CordovaCall new];
+                NSUUID *ours = [NSUUID UUID];
+                p.activeCalls[@"session"] = [p newActiveCallEntryWithUUID:ours];
+                CXCall *other = observedCall([NSUUID UUID], NO);
+                if ([variant isEqual:@"own-call-ended"]) {
+                    p.activeCalls[@"second"] = [p newActiveCallEntryWithUUID:other.UUID];
+                }
+                [p callObserver:p.callController callChanged:other];
+                setHeld(p, ours, YES, [variant isEqual:@"js-hold"] ? @"hold" : nil);
+                other.hasEnded = YES;
+                NSMutableArray *calls = [@[observedCall(ours, YES), other] mutableCopy];
+                if ([variant isEqual:@"other-call-active"]) [calls addObject:observedCall([NSUUID UUID], NO)];
+                p.provider.calls = calls;
+                [p callObserver:p.callController callChanged:other];
+                check(p.provider.transactions.count == 0, variant);
+            }
         } else if ([scenario isEqual:@"console-log"]) {
             NSString *message = @"\"]; logged.push('unexpected'); // \\\n\t caf\u00e9 \u2028 \u2029";
             dispatch_sync(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
@@ -1142,6 +1211,9 @@ METHODS = [
     "sendCordovaEventForCallResponse:",
     "resolveCommandForSessionId:",
     "_removeEndedCallForSessionId:",
+    "performSetHeldCallAction:",
+    "callObserver:",
+    "_resumeCallHeldForOtherAppCall",
     "_dismissRingingCall:",
     "_reportAndEndDummyCall",
     "newActiveCallEntryWithUUID:",
@@ -1180,6 +1252,12 @@ class IOSCallLifecycleTests(unittest.TestCase):
 
     def test_report_answer_retry(self):
         self.run_scenario("report-answer-retry")
+
+    def test_resume_after_other_app_call(self):
+        self.run_scenario("resume-after-other-app-call")
+
+    def test_no_resume_after_other_app_call(self):
+        self.run_scenario("no-resume-after-other-app-call")
 
     def test_console_log_replays_startup_and_forwards_live_messages(self):
         self.run_scenario("console-log")
