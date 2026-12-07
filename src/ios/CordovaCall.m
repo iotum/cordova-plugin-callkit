@@ -1690,14 +1690,22 @@ NSString* const KEY_VOIP_PUSH_TOKEN = @"PK_deviceToken";
     if (!isOnHold || programmatic) {
         [entry removeObjectForKey:@"resumeAfterOtherAppCallEnds"];
         [entry removeObjectForKey:@"recoveryActionUUID"];
+        [entry removeObjectForKey:@"ringingInterruptionUUIDs"];
     } else if (!wasHeld) {
         // Check the snapshot in case the provider action arrives before the external observer callback.
         for (CXCall *other in self.callController.callObserver.calls) {
-            if (!other.hasEnded && !other.isOnHold && ![self.dummyCallUUIDs containsObject:other.UUID] &&
-                ![self sessionIdForUUID:other.UUID]) {
+            if (other.hasEnded || other.isOnHold || [self.dummyCallUUIDs containsObject:other.UUID] ||
+                [self sessionIdForUUID:other.UUID]) continue;
+            [self.otherAppCallUUIDs addObject:other.UUID];
+            if (other.hasConnected || other.isOutgoing) {
                 entry[@"resumeAfterOtherAppCallEnds"] = @YES;
+                [entry removeObjectForKey:@"ringingInterruptionUUIDs"];
                 break;
             }
+            // Hold & Accept can hold our call before the incoming call connects.
+            NSMutableSet<NSUUID *> *ringing = entry[@"ringingInterruptionUUIDs"] ?: [NSMutableSet set];
+            [ringing addObject:other.UUID];
+            entry[@"ringingInterruptionUUIDs"] = ringing;
         }
     }
     [action fulfill];
@@ -1713,10 +1721,18 @@ NSString* const KEY_VOIP_PUSH_TOKEN = @"PK_deviceToken";
     }
     // Other plugin calls are in activeCalls before CallKit sees them.
     if (!call.hasEnded) {
-        if (![self sessionIdForUUID:call.UUID]) [self.otherAppCallUUIDs addObject:call.UUID];
-        return;
+        if ([self sessionIdForUUID:call.UUID]) return;
+        [self.otherAppCallUUIDs addObject:call.UUID];
     }
-    if (![self.otherAppCallUUIDs containsObject:call.UUID]) return;
+    if (![self.otherAppCallUUIDs containsObject:call.UUID] || (!call.hasConnected && !call.hasEnded)) return;
+    for (NSMutableDictionary *entry in self.activeCalls.allValues) {
+        NSMutableSet<NSUUID *> *ringing = entry[@"ringingInterruptionUUIDs"];
+        if (![ringing containsObject:call.UUID]) continue;
+        [ringing removeObject:call.UUID];
+        if (call.hasConnected) entry[@"resumeAfterOtherAppCallEnds"] = @YES;
+        if (call.hasConnected || ringing.count == 0) [entry removeObjectForKey:@"ringingInterruptionUUIDs"];
+    }
+    if (!call.hasEnded) return;
     [self.otherAppCallUUIDs removeObject:call.UUID];
     [self logMessage:[NSString stringWithFormat:@"callObserver: other app's call ended; callUUID=%@", call.UUID.UUIDString]];
     [self _resumeCallHeldForOtherAppCallMatchingUUID:nil allowRetry:YES];

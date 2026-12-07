@@ -1137,6 +1137,35 @@ int main(int argc, const char *argv[]) {
             [p provider:p.provider didActivateAudioSession:[AVAudioSession sharedInstance]];
             check([p.commandDelegate.results[@"unhold-listener"].value[@"sessionId"] isEqual:@"session"],
                 @"JS receives unhold event");
+        } else if ([scenario isEqual:@"ringing-before-hold"]) {
+            for (NSString *variant in @[@"missed", @"answered", @"connected-at-end", @"explicit-hold"]) {
+                p = [CordovaCall new];
+                NSUUID *ours = [NSUUID UUID];
+                p.activeCalls[@"session"] = [p newActiveCallEntryWithUUID:ours];
+                CXCall *other = observedCall([NSUUID UUID], NO);
+                other.hasConnected = NO;
+                p.provider.calls = @[observedCall(ours, NO), other];
+                [p callObserver:p.callController callChanged:other];
+                setHeld(p, ours, YES, nil);
+                check(!p.activeCalls[@"session"][@"resumeAfterOtherAppCallEnds"], @"ringing alone does not mark a hold for recovery");
+                p.provider.calls = @[observedCall(ours, YES), other];
+                if ([variant isEqual:@"explicit-hold"]) setHeld(p, ours, YES, @"hold");
+                BOOL answered = ![variant isEqual:@"missed"];
+                other.hasConnected = answered;
+                if (![variant isEqual:@"connected-at-end"]) [p callObserver:p.callController callChanged:other];
+                other.hasEnded = YES;
+                [p callObserver:p.callController callChanged:other];
+                BOOL shouldResume = answered && ![variant isEqual:@"explicit-hold"];
+                check(p.provider.transactions.count == (shouldResume ? 1 : 0), variant);
+                if (!shouldResume) {
+                    CXCall *later = observedCall([NSUUID UUID], NO);
+                    p.provider.calls = @[observedCall(ours, YES), later];
+                    [p callObserver:p.callController callChanged:later];
+                    later.hasEnded = YES;
+                    [p callObserver:p.callController callChanged:later];
+                    check(p.provider.transactions.count == 0, @"unrelated call ending does not revive abandoned recovery");
+                }
+            }
         } else if ([scenario isEqual:@"no-resume-after-other-app-call"]) {
             for (NSString *variant in @[@"js-hold", @"manual-prehold", @"other-call-active", @"own-call-ended"]) {
                 p = [CordovaCall new];
@@ -1148,7 +1177,6 @@ int main(int argc, const char *argv[]) {
                 }
                 if ([variant isEqual:@"manual-prehold"]) {
                     setHeld(p, ours, YES, nil);
-                    other.hasConnected = NO; // Incoming call was never answered.
                 }
                 p.provider.calls = @[observedCall(ours, [variant isEqual:@"manual-prehold"]), other];
                 [p callObserver:p.callController callChanged:other];
@@ -1356,6 +1384,9 @@ class IOSCallLifecycleTests(unittest.TestCase):
 
     def test_no_resume_after_other_app_call(self):
         self.run_scenario("no-resume-after-other-app-call")
+
+    def test_ringing_before_hold(self):
+        self.run_scenario("ringing-before-hold")
 
     def test_dummy_call_not_external(self):
         self.run_scenario("dummy-call-not-external")
