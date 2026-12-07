@@ -14,6 +14,7 @@ static const NSUInteger MAX_PENDING_LOG_MESSAGES = 500;
 @property (nonatomic, copy) NSString *logCallbackId;
 @property (nonatomic, strong) NSMutableArray<NSString *> *pendingLogMessages;
 @property (nonatomic) NSUInteger droppedLogMessageCount;
+@property (nonatomic, strong) NSMutableSet<NSUUID *> *dummyCallUUIDs;
 - (void)sendLogMessage:(NSString *)line;
 @end
 
@@ -74,6 +75,7 @@ NSString* const KEY_VOIP_PUSH_TOKEN = @"PK_deviceToken";
     self.callController = [[CXCallController alloc] init];
     self.activeCalls = [[NSMutableDictionary alloc] init];
     self.endedSessionIds = [[NSMutableSet alloc] init];
+    self.dummyCallUUIDs = [[NSMutableSet alloc] init];
     // No calls of ours exist yet, so every live call is from another app.
     self.otherAppCallUUIDs = [[NSMutableSet alloc] init];
     for (CXCall *call in self.callController.callObserver.calls) {
@@ -1494,7 +1496,14 @@ NSString* const KEY_VOIP_PUSH_TOKEN = @"PK_deviceToken";
 
 - (void)provider:(CXProvider *)provider timedOutPerformingAction:(CXAction *)action
 {
-    if ([action isKindOfClass:[CXAnswerCallAction class]]) {
+    if ([action isKindOfClass:[CXSetHeldCallAction class]]) {
+        CXSetHeldCallAction *heldAction = (CXSetHeldCallAction *)action;
+        NSString *sessionId = [self sessionIdForUUID:heldAction.callUUID];
+        NSMutableDictionary *entry = sessionId ? self.activeCalls[sessionId] : nil;
+        if ([entry[@"recoveryActionUUID"] isEqual:action.UUID]) {
+            [entry removeObjectForKey:@"recoveryActionUUID"];
+        }
+    } else if ([action isKindOfClass:[CXAnswerCallAction class]]) {
         CXAnswerCallAction *answerAction = (CXAnswerCallAction *)action;
         NSString *sessionId = [self sessionIdForUUID:answerAction.callUUID];
         [self logMessage:[NSString stringWithFormat:@"CallKit timed out performing answer; sessionId=%@ callUUID=%@ actionUUID=%@", sessionId, answerAction.callUUID, answerAction.UUID]];
@@ -1671,19 +1680,38 @@ NSString* const KEY_VOIP_PUSH_TOKEN = @"PK_deviceToken";
         [action fulfill];
         return;
     }
+    NSMutableDictionary *entry = self.activeCalls[sessionId];
     NSString *pendingEmitKey = isOnHold ? @"pendingDeactivateAudioSessionEmits" : @"pendingActivateAudioSessionEmits";
-    [self.activeCalls[sessionId][pendingEmitKey] addObject:@{@"uuid": action.UUID.UUIDString, @"type": isOnHold ? @"hold" : @"unhold"}];
-    // Holds from CallKit (e.g. "Hold & Accept" for another app's call) are resumed when that call ends;
-    // holds requested by JS are left for JS to resume.
-    BOOL programmatic = self.activeCalls[sessionId][@"callbackMap"][action.UUID.UUIDString] != nil;
-    self.activeCalls[sessionId][@"resumeAfterOtherAppCallEnds"] = @(isOnHold && !programmatic);
+    [entry[pendingEmitKey] addObject:@{@"uuid": action.UUID.UUIDString, @"type": isOnHold ? @"hold" : @"unhold"}];
+    BOOL programmatic = entry[@"callbackMap"][action.UUID.UUIDString] != nil;
+    // A prior hold action may be fulfilled before the observer reflects that state.
+    BOOL wasHeld = entry[@"lastHoldState"] ? [entry[@"lastHoldState"] boolValue] : call.isOnHold;
+    entry[@"lastHoldState"] = @(isOnHold);
+    if (!isOnHold || programmatic) {
+        [entry removeObjectForKey:@"resumeAfterOtherAppCallEnds"];
+        [entry removeObjectForKey:@"recoveryActionUUID"];
+    } else if (!wasHeld) {
+        // Check the snapshot in case the provider action arrives before the external observer callback.
+        for (CXCall *other in self.callController.callObserver.calls) {
+            if (!other.hasEnded && !other.isOnHold && ![self.dummyCallUUIDs containsObject:other.UUID] &&
+                ![self sessionIdForUUID:other.UUID]) {
+                entry[@"resumeAfterOtherAppCallEnds"] = @YES;
+                break;
+            }
+        }
+    }
     [action fulfill];
 }
 
 // CXCallObserverDelegate. CallKit never unholds our call when another app's call ends, so do it here.
 - (void)callObserver:(CXCallObserver *)callObserver callChanged:(CXCall *)call
 {
-    // Our calls are in activeCalls before CallKit sees them, so an unknown live call belongs to another app.
+    // Dummy calls are reported outside activeCalls and remain ours through their end notification.
+    if ([self.dummyCallUUIDs containsObject:call.UUID]) {
+        if (call.hasEnded) [self.dummyCallUUIDs removeObject:call.UUID];
+        return;
+    }
+    // Other plugin calls are in activeCalls before CallKit sees them.
     if (!call.hasEnded) {
         if (![self sessionIdForUUID:call.UUID]) [self.otherAppCallUUIDs addObject:call.UUID];
         return;
@@ -1691,15 +1719,15 @@ NSString* const KEY_VOIP_PUSH_TOKEN = @"PK_deviceToken";
     if (![self.otherAppCallUUIDs containsObject:call.UUID]) return;
     [self.otherAppCallUUIDs removeObject:call.UUID];
     [self logMessage:[NSString stringWithFormat:@"callObserver: other app's call ended; callUUID=%@", call.UUID.UUIDString]];
-    [self _resumeCallHeldForOtherAppCall];
+    [self _resumeCallHeldForOtherAppCallMatchingUUID:nil allowRetry:YES];
 }
 
-- (void)_resumeCallHeldForOtherAppCall
+- (void)_resumeCallHeldForOtherAppCallMatchingUUID:(NSUUID *)expectedUUID allowRetry:(BOOL)allowRetry
 {
     NSString *heldSessionId = nil;
     NSUUID *heldCallUUID = nil;
     for (CXCall *observedCall in self.callController.callObserver.calls) {
-        if (observedCall.hasEnded) continue;
+        if (observedCall.hasEnded || [self.dummyCallUUIDs containsObject:observedCall.UUID]) continue;
         NSString *sessionId = [self sessionIdForUUID:observedCall.UUID];
         if (!observedCall.isOnHold) {
             [self logMessage:[NSString stringWithFormat:@"callObserver: not resuming held call; another call is still active; callUUID=%@ sessionId=%@", observedCall.UUID.UUIDString, sessionId]];
@@ -1714,17 +1742,27 @@ NSString* const KEY_VOIP_PUSH_TOKEN = @"PK_deviceToken";
             heldCallUUID = observedCall.UUID;
         }
     }
-    if (!heldSessionId) return;
+    if (!heldSessionId || (expectedUUID && ![heldCallUUID isEqual:expectedUUID])) return;
+    NSMutableDictionary *entry = self.activeCalls[heldSessionId];
+    if (entry[@"recoveryActionUUID"] || [entry[@"pendingEnd"] boolValue]) return;
 
     [self logMessage:[NSString stringWithFormat:@"callObserver: resuming call held by CallKit; sessionId=%@", heldSessionId]];
-    self.activeCalls[heldSessionId][@"resumeAfterOtherAppCallEnds"] = @NO;
     CXSetHeldCallAction *unholdAction = [[CXSetHeldCallAction alloc] initWithCallUUID:heldCallUUID onHold:NO];
+    entry[@"recoveryActionUUID"] = unholdAction.UUID;
     CXTransaction *transaction = [[CXTransaction alloc] initWithAction:unholdAction];
     // Not in callbackMap, so performSetHeldCallAction treats it as UI-initiated and emits "unhold" to JS
     // after didActivateAudioSession.
     [self.callController requestTransaction:transaction completion:^(NSError * _Nullable error) {
         if (error != nil) {
-            [self logMessage:[NSString stringWithFormat:@"callObserver: resume failed; sessionId=%@ error=%@", heldSessionId, error.localizedDescription]];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                NSMutableDictionary *current = self.activeCalls[heldSessionId];
+                if (current != entry || ![current[@"recoveryActionUUID"] isEqual:unholdAction.UUID]) return;
+                [current removeObjectForKey:@"recoveryActionUUID"];
+                [self logMessage:[NSString stringWithFormat:@"callObserver: resume failed; sessionId=%@ error=%@", heldSessionId, error.localizedDescription]];
+                if (allowRetry) {
+                    [self _resumeCallHeldForOtherAppCallMatchingUUID:heldCallUUID allowRetry:NO];
+                }
+            });
         }
     }];
 }
@@ -1821,12 +1859,16 @@ NSString* const KEY_VOIP_PUSH_TOKEN = @"PK_deviceToken";
 - (void)_reportAndEndDummyCall {
     [self logMessage:@"_reportAndEndDummyCall: reporting dummy call for discarded VoIP push"];
     NSUUID *dummyUUID = [[NSUUID alloc] init];
+    [self.dummyCallUUIDs addObject:dummyUUID];
     CXHandle *handle = [[CXHandle alloc] initWithType:CXHandleTypePhoneNumber value:@"Unknown"];
     CXCallUpdate *callUpdate = [[CXCallUpdate alloc] init];
     callUpdate.remoteHandle = handle;
     callUpdate.localizedCallerName = nil;
     [self.provider reportNewIncomingCallWithUUID:dummyUUID update:callUpdate completion:^(NSError * _Nullable error) {
         if (error != nil) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [self.dummyCallUUIDs removeObject:dummyUUID];
+            });
             [self logMessage:[NSString stringWithFormat:@"_reportAndEndDummyCall: failed to report dummy incoming call: %@", error.localizedDescription]];
             return;
         }
