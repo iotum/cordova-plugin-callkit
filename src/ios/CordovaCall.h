@@ -6,7 +6,7 @@
 
 @protocol RTCAudioSessionDelegate;
 
-@interface CordovaCall : CDVPlugin <PKPushRegistryDelegate, CXProviderDelegate, RTCAudioSessionDelegate>
+@interface CordovaCall : CDVPlugin <PKPushRegistryDelegate, CXProviderDelegate, CXCallObserverDelegate, RTCAudioSessionDelegate>
 
 // PushKit
 @property (nonatomic, copy) NSString *VoIPPushCallbackId;
@@ -21,6 +21,7 @@
 @property (nonatomic, strong) CXCallController *callController;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSMutableDictionary *> *activeCalls; // Stores each active call, mapped by call ID
 @property (nonatomic, strong) NSMutableSet<NSString *> *endedSessionIds; // Sessions whose call was torn down
+@property (nonatomic, strong) NSMutableSet<NSUUID *> *otherAppCallUUIDs; // Live calls owned by other CallKit apps
 
 - (void)updateProviderConfig;
 - (void)setupAudioSession;
