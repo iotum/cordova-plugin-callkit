@@ -16,7 +16,11 @@ PREAMBLE = r"""
 
 static const NSUInteger MAX_PENDING_LOG_MESSAGES = 500;
 static const NSTimeInterval UNHOLD_AUDIO_ACTIVATION_TIMEOUT = 0;
+static const NSTimeInterval UNHOLD_AUDIO_ACTIVATION_RETRY_DELAYS[] = {0, 0, 0};
+static const NSUInteger UNHOLD_AUDIO_ACTIVATION_RETRY_COUNT = 3;
 static NSUInteger audioSessionActivations = 0;
+static NSUInteger audioSessionActivationFailures = 0;
+static void (^afterFailedActivation)(void) = nil;
 
 enum { CDVCommandStatus_OK = 1, CDVCommandStatus_ERROR = 9 };
 enum { CXHandleTypePhoneNumber, CXCallEndedReasonRemoteEnded, CXCallEndedReasonFailed };
@@ -49,7 +53,15 @@ NSUInteger bgTask;
 @end
 @implementation AVAudioSession
 + (instancetype)sharedInstance { return [self new]; }
-- (BOOL)setActive:(BOOL)active error:(NSError **)error { if (active) audioSessionActivations++; return YES; }
+- (BOOL)setActive:(BOOL)active error:(NSError **)error {
+    if (!active) return YES;
+    audioSessionActivations++;
+    if (audioSessionActivationFailures == 0) return YES;
+    audioSessionActivationFailures--;
+    if (error) *error = [NSError errorWithDomain:NSOSStatusErrorDomain code:561017449 userInfo:nil];
+    if (afterFailedActivation) dispatch_async(dispatch_get_main_queue(), afterFailedActivation);
+    return NO;
+}
 @end
 
 @interface RTCAudioSession : NSObject
@@ -1142,11 +1154,14 @@ int main(int argc, const char *argv[]) {
             check([p.commandDelegate.results[@"unhold-listener"].value[@"sessionId"] isEqual:@"session"],
                 @"JS receives unhold event");
         } else if ([scenario isEqual:@"unhold-activation-fallback"]) {
-            for (NSString *variant in @[@"fallback", @"callkit-activates", @"callkit-late"]) {
+            for (NSString *variant in @[@"fallback", @"callkit-activates", @"callkit-late", @"retry-succeeds", @"retry-gives-up", @"callkit-activates-during-retry"]) {
                 p = [CordovaCall new];
                 callKitAudioSessionActive = NO;
                 manualAudioSessionActivation = NO;
                 audioSessionActivations = 0;
+                audioSessionActivationFailures = [variant isEqual:@"retry-succeeds"] ? 2
+                    : [variant isEqual:@"retry-gives-up"] ? NSUIntegerMax
+                    : [variant isEqual:@"callkit-activates-during-retry"] ? 1 : 0;
                 NSUUID *ours = [NSUUID UUID];
                 p.activeCalls[@"session"] = [p newActiveCallEntryWithUUID:ours];
                 p.provider.calls = @[observedCall(ours, NO)];
@@ -1154,6 +1169,25 @@ int main(int argc, const char *argv[]) {
                 [p registerEvent:[[CDVInvokedUrlCommand alloc] initWithArguments:@[@"unhold"]
                     callbackId:@"unhold-listener" className:@"" methodName:@""]];
                 setHeld(p, ours, NO, nil);
+                if ([variant hasPrefix:@"retry-"]) {
+                    for (int i = 0; i < 10; i++) drainMainQueue();
+                    BOOL givesUp = [variant isEqual:@"retry-gives-up"];
+                    check(audioSessionActivations == (givesUp ? UNHOLD_AUDIO_ACTIVATION_RETRY_COUNT + 1 : 3), variant);
+                    check(callKitAudioSessionActive == !givesUp, @"retry activates audio unless every attempt fails");
+                    check((p.commandDelegate.results[@"unhold-listener"] != nil) == !givesUp, @"JS receives unhold only after activation");
+                    continue;
+                }
+                if ([variant isEqual:@"callkit-activates-during-retry"]) {
+                    CordovaCall *plugin = p;
+                    afterFailedActivation = ^{
+                        [plugin provider:plugin.provider didActivateAudioSession:[AVAudioSession sharedInstance]];
+                    };
+                    for (int i = 0; i < 10; i++) drainMainQueue();
+                    afterFailedActivation = nil;
+                    check(audioSessionActivations == 1, @"retry stops once CallKit activates audio");
+                    check(p.commandDelegate.resultHistory[@"unhold-listener"].count == 1, @"unhold is emitted once");
+                    continue;
+                }
                 BOOL fallback = ![variant isEqual:@"callkit-activates"];
                 if (!fallback) [p provider:p.provider didActivateAudioSession:[AVAudioSession sharedInstance]];
                 drainMainQueue();

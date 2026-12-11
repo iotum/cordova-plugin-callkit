@@ -12,6 +12,9 @@ static const NSUInteger MAX_PENDING_LOG_MESSAGES = 500;
 // After a cellular call interrupts a held call, CallKit can fulfill the unhold without ever calling
 // didActivateAudioSession; activate the session ourselves if it has not done so by then.
 static const NSTimeInterval UNHOLD_AUDIO_ACTIVATION_TIMEOUT = 1.0;
+// Activation fails while another app still holds the audio (e.g. Phone releasing it slowly), so retry.
+static const NSTimeInterval UNHOLD_AUDIO_ACTIVATION_RETRY_DELAYS[] = {1.0, 2.0, 4.0};
+static const NSUInteger UNHOLD_AUDIO_ACTIVATION_RETRY_COUNT = sizeof(UNHOLD_AUDIO_ACTIVATION_RETRY_DELAYS) / sizeof(UNHOLD_AUDIO_ACTIVATION_RETRY_DELAYS[0]);
 
 @interface CordovaCall ()
 @property (nonatomic, copy) NSString *logCallbackId;
@@ -1726,12 +1729,12 @@ NSString* const KEY_VOIP_PUSH_TOKEN = @"PK_deviceToken";
     if (!isOnHold) {
         NSString *actionUUID = action.UUID.UUIDString;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(UNHOLD_AUDIO_ACTIVATION_TIMEOUT * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            [self _activateAudioSessionIfCallKitDidNotForSessionId:sessionId unholdActionUUID:actionUUID];
+            [self _activateAudioSessionIfCallKitDidNotForSessionId:sessionId unholdActionUUID:actionUUID attempt:0];
         });
     }
 }
 
-- (void)_activateAudioSessionIfCallKitDidNotForSessionId:(NSString *)sessionId unholdActionUUID:(NSString *)actionUUID
+- (void)_activateAudioSessionIfCallKitDidNotForSessionId:(NSString *)sessionId unholdActionUUID:(NSString *)actionUUID attempt:(NSUInteger)attempt
 {
     if (callKitAudioSessionActive) return;
     NSMutableDictionary *entry = self.activeCalls[sessionId];
@@ -1741,10 +1744,19 @@ NSString* const KEY_VOIP_PUSH_TOKEN = @"PK_deviceToken";
     CXCall *call = [self callForUUID:entry[@"callUUID"]];
     if (!call || call.hasEnded || call.isOnHold) return;
 
-    [self logMessage:[NSString stringWithFormat:@"unhold: CallKit did not activate audio within %.1fs, activating it; sessionId=%@", UNHOLD_AUDIO_ACTIVATION_TIMEOUT, sessionId]];
+    [self logMessage:[NSString stringWithFormat:@"unhold: CallKit has not activated audio, activating it (attempt %lu of %lu); sessionId=%@",
+        (unsigned long)attempt + 1, (unsigned long)UNHOLD_AUDIO_ACTIVATION_RETRY_COUNT + 1, sessionId]];
     NSError *error = nil;
     if (![[AVAudioSession sharedInstance] setActive:YES error:&error]) {
-        [self logMessage:[NSString stringWithFormat:@"unhold: audio session activation failed; sessionId=%@ error=%@", sessionId, error]];
+        if (attempt >= UNHOLD_AUDIO_ACTIVATION_RETRY_COUNT) {
+            [self logMessage:[NSString stringWithFormat:@"unhold: audio session activation failed, giving up; sessionId=%@ error=%@", sessionId, error]];
+            return;
+        }
+        NSTimeInterval delay = UNHOLD_AUDIO_ACTIVATION_RETRY_DELAYS[attempt];
+        [self logMessage:[NSString stringWithFormat:@"unhold: audio session activation failed, retrying in %.1fs; sessionId=%@ error=%@", delay, sessionId, error]];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [self _activateAudioSessionIfCallKitDidNotForSessionId:sessionId unholdActionUUID:actionUUID attempt:attempt + 1];
+        });
         return;
     }
     [self provider:self.provider didActivateAudioSession:[AVAudioSession sharedInstance]];
