@@ -1154,7 +1154,8 @@ int main(int argc, const char *argv[]) {
             check([p.commandDelegate.results[@"unhold-listener"].value[@"sessionId"] isEqual:@"session"],
                 @"JS receives unhold event");
         } else if ([scenario isEqual:@"unhold-activation-fallback"]) {
-            for (NSString *variant in @[@"fallback", @"callkit-activates", @"callkit-late", @"retry-succeeds", @"retry-gives-up", @"callkit-activates-during-retry"]) {
+            for (NSString *variant in @[@"fallback", @"callkit-activates", @"callkit-late", @"retry-succeeds", @"retry-gives-up", @"callkit-activates-during-retry",
+                    @"second-unhold-late-callkit", @"second-unhold-no-callkit", @"hold-during-window"]) {
                 p = [CordovaCall new];
                 callKitAudioSessionActive = NO;
                 manualAudioSessionActivation = NO;
@@ -1168,7 +1169,32 @@ int main(int argc, const char *argv[]) {
                 callbackIds[@"unhold"] = [NSMutableArray new];
                 [p registerEvent:[[CDVInvokedUrlCommand alloc] initWithArguments:@[@"unhold"]
                     callbackId:@"unhold-listener" className:@"" methodName:@""]];
+                if ([variant hasPrefix:@"second-unhold-"]) {
+                    NSUUID *second = [NSUUID UUID];
+                    p.activeCalls[@"second"] = [p newActiveCallEntryWithUUID:second];
+                    p.provider.calls = @[observedCall(ours, NO), observedCall(second, NO)];
+                    setHeld(p, ours, NO, nil);
+                    drainMainQueue();
+                    check(audioSessionActivations == 1 && manualAudioSessionActivation, @"fallback activates audio for the first call");
+                    setHeld(p, second, NO, nil);
+                    if ([variant isEqual:@"second-unhold-late-callkit"]) {
+                        [p provider:p.provider didActivateAudioSession:[AVAudioSession sharedInstance]];
+                    }
+                    for (int i = 0; i < 10; i++) drainMainQueue();
+                    NSArray *sessions = [[p.commandDelegate.resultHistory[@"unhold-listener"] valueForKey:@"value"] valueForKey:@"sessionId"];
+                    check([sessions isEqualToArray:@[@"session", @"second"]], variant);
+                    check(audioSessionActivations == 1, @"WebRTC is activated once");
+                    continue;
+                }
                 setHeld(p, ours, NO, nil);
+                if ([variant isEqual:@"hold-during-window"]) {
+                    // The observer still reports the call as not held.
+                    setHeld(p, ours, YES, nil);
+                    for (int i = 0; i < 10; i++) drainMainQueue();
+                    check(audioSessionActivations == 0 && !callKitAudioSessionActive, @"newer hold blocks the fallback");
+                    check(!p.commandDelegate.results[@"unhold-listener"], @"no unhold after a newer hold");
+                    continue;
+                }
                 if ([variant hasPrefix:@"retry-"]) {
                     for (int i = 0; i < 10; i++) drainMainQueue();
                     BOOL givesUp = [variant isEqual:@"retry-gives-up"];

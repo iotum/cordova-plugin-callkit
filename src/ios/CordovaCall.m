@@ -1345,24 +1345,23 @@ NSString* const KEY_VOIP_PUSH_TOKEN = @"PK_deviceToken";
 
 - (void)provider:(CXProvider *)provider didActivateAudioSession:(AVAudioSession *)audioSession
 {
-    if (manualAudioSessionActivation) {
-        manualAudioSessionActivation = NO;
-        if (callKitAudioSessionActive) {
-            // WebRTC was already started by the unhold fallback.
-            [self logMessage:@"didActivateAudioSession: CallKit activated audio after the unhold fallback"];
-            return;
-        }
+    BOOL activatedByFallback = manualAudioSessionActivation && callKitAudioSessionActive;
+    manualAudioSessionActivation = NO;
+    if (activatedByFallback) {
+        // WebRTC was already started by the unhold fallback; still deliver callbacks queued since then.
+        [self logMessage:@"didActivateAudioSession: CallKit activated audio after the unhold fallback"];
+    } else {
+        NSString *routeOnActivate = ([[AVAudioSession sharedInstance].currentRoute.outputs count] > 0)
+            ? [AVAudioSession sharedInstance].currentRoute.outputs[0].portType : @"none";
+        [self logMessage:[NSString stringWithFormat:@"didActivateAudioSession: route=%@, category=%@, mode=%@",
+            routeOnActivate,
+            [AVAudioSession sharedInstance].category,
+            [AVAudioSession sharedInstance].mode]];
+        [[RTCAudioSession sharedInstance] audioSessionDidActivate:audioSession];
+        [RTCAudioSession sharedInstance].isAudioEnabled = YES;
+        monitorAudioRouteChange = YES;
+        callKitAudioSessionActive = YES;
     }
-    NSString *routeOnActivate = ([[AVAudioSession sharedInstance].currentRoute.outputs count] > 0)
-        ? [AVAudioSession sharedInstance].currentRoute.outputs[0].portType : @"none";
-    [self logMessage:[NSString stringWithFormat:@"didActivateAudioSession: route=%@, category=%@, mode=%@",
-        routeOnActivate,
-        [AVAudioSession sharedInstance].category,
-        [AVAudioSession sharedInstance].mode]];
-    [[RTCAudioSession sharedInstance] audioSessionDidActivate:audioSession];
-    [RTCAudioSession sharedInstance].isAudioEnabled = YES;
-    monitorAudioRouteChange = YES;
-    callKitAudioSessionActive = YES;
 
     // Stage 1: handle answer/unhold immediately after CallKit activates the audio session.
     // sendCall stays queued and is handled after WebRTC audio starts.
@@ -1736,13 +1735,19 @@ NSString* const KEY_VOIP_PUSH_TOKEN = @"PK_deviceToken";
 
 - (void)_activateAudioSessionIfCallKitDidNotForSessionId:(NSString *)sessionId unholdActionUUID:(NSString *)actionUUID attempt:(NSUInteger)attempt
 {
-    if (callKitAudioSessionActive) return;
     NSMutableDictionary *entry = self.activeCalls[sessionId];
     if (!entry || [entry[@"pendingEnd"] boolValue]) return;
     // Removed from pending emits once didActivateAudioSession handles it.
     if (![[entry[@"pendingActivateAudioSessionEmits"] valueForKey:@"uuid"] containsObject:actionUUID]) return;
     CXCall *call = [self callForUUID:entry[@"callUUID"]];
-    if (!call || call.hasEnded || call.isOnHold) return;
+    // lastHoldState catches a newer hold before the call observer reflects it.
+    if (!call || call.hasEnded || call.isOnHold || [entry[@"lastHoldState"] boolValue]) return;
+    if (callKitAudioSessionActive) {
+        // Audio is already active, so no activation will arrive to deliver this unhold.
+        [self logMessage:[NSString stringWithFormat:@"unhold: audio already active, delivering pending callbacks; sessionId=%@", sessionId]];
+        [self processPendingActivateEmitsSkippingTypes:[NSSet setWithObjects:@"sendCall", nil] source:@"unholdActivationFallback"];
+        return;
+    }
 
     [self logMessage:[NSString stringWithFormat:@"unhold: CallKit has not activated audio, activating it (attempt %lu of %lu); sessionId=%@",
         (unsigned long)attempt + 1, (unsigned long)UNHOLD_AUDIO_ACTIVATION_RETRY_COUNT + 1, sessionId]];
