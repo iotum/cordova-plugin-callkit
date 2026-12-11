@@ -20,6 +20,7 @@ static const NSTimeInterval UNHOLD_AUDIO_ACTIVATION_RETRY_DELAYS[] = {0, 0, 0};
 static const NSUInteger UNHOLD_AUDIO_ACTIVATION_RETRY_COUNT = 3;
 static NSUInteger audioSessionActivations = 0;
 static NSUInteger audioSessionActivationFailures = 0;
+static NSUInteger rtcAudioSessionActivations = 0;
 static void (^afterFailedActivation)(void) = nil;
 
 enum { CDVCommandStatus_OK = 1, CDVCommandStatus_ERROR = 9 };
@@ -72,7 +73,7 @@ NSUInteger bgTask;
 @end
 @implementation RTCAudioSession
 + (instancetype)sharedInstance { return [self new]; }
-- (void)audioSessionDidActivate:(AVAudioSession *)session {}
+- (void)audioSessionDidActivate:(AVAudioSession *)session { rtcAudioSessionActivations++; }
 - (void)audioSessionDidDeactivate:(AVAudioSession *)session {}
 @end
 
@@ -1160,6 +1161,7 @@ int main(int argc, const char *argv[]) {
                 callKitAudioSessionActive = NO;
                 manualAudioSessionActivation = NO;
                 audioSessionActivations = 0;
+                rtcAudioSessionActivations = 0;
                 audioSessionActivationFailures = [variant isEqual:@"retry-succeeds"] ? 2
                     : [variant isEqual:@"retry-gives-up"] ? NSUIntegerMax
                     : [variant isEqual:@"callkit-activates-during-retry"] ? 1 : 0;
@@ -1183,7 +1185,8 @@ int main(int argc, const char *argv[]) {
                     for (int i = 0; i < 10; i++) drainMainQueue();
                     NSArray *sessions = [[p.commandDelegate.resultHistory[@"unhold-listener"] valueForKey:@"value"] valueForKey:@"sessionId"];
                     check([sessions isEqualToArray:@[@"session", @"second"]], variant);
-                    check(audioSessionActivations == 1, @"WebRTC is activated once");
+                    check(audioSessionActivations == 1, @"audio session is activated once");
+                    check(rtcAudioSessionActivations == 1, @"WebRTC is activated once");
                     continue;
                 }
                 setHeld(p, ours, NO, nil);
@@ -1218,11 +1221,13 @@ int main(int argc, const char *argv[]) {
                 if (!fallback) [p provider:p.provider didActivateAudioSession:[AVAudioSession sharedInstance]];
                 drainMainQueue();
                 check(audioSessionActivations == (fallback ? 1 : 0), variant);
+                check(rtcAudioSessionActivations == 1, @"WebRTC is activated once");
                 check(callKitAudioSessionActive, @"audio is active after unhold");
                 check([p.commandDelegate.results[@"unhold-listener"].value[@"sessionId"] isEqual:@"session"], @"JS receives unhold");
                 if ([variant isEqual:@"callkit-late"]) {
                     [p provider:p.provider didActivateAudioSession:[AVAudioSession sharedInstance]];
                     check(!manualAudioSessionActivation, @"late CallKit activation clears the fallback");
+                    check(rtcAudioSessionActivations == 1, @"late CallKit activation does not restart WebRTC");
                     check(p.commandDelegate.resultHistory[@"unhold-listener"].count == 1, @"unhold is emitted once");
                 }
             }
