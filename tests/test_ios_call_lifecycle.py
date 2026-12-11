@@ -15,6 +15,8 @@ PREAMBLE = r"""
 #import <dispatch/dispatch.h>
 
 static const NSUInteger MAX_PENDING_LOG_MESSAGES = 500;
+static const NSTimeInterval UNHOLD_AUDIO_ACTIVATION_TIMEOUT = 0;
+static NSUInteger audioSessionActivations = 0;
 
 enum { CDVCommandStatus_OK = 1, CDVCommandStatus_ERROR = 9 };
 enum { CXHandleTypePhoneNumber, CXCallEndedReasonRemoteEnded, CXCallEndedReasonFailed };
@@ -26,7 +28,7 @@ NSMutableArray *pendingCallResponses;
 NSDictionary *pendingCallFromRecents;
 NSString *PENDING_RESPONSE_ANSWER = @"pendingResponseAnswer";
 NSString *PENDING_RESPONSE_REJECT = @"pendingResponseReject";
-BOOL monitorAudioRouteChange, callKitAudioSessionActive;
+BOOL monitorAudioRouteChange, callKitAudioSessionActive, manualAudioSessionActivation;
 NSUInteger bgTask;
 
 @interface UIApplication : NSObject
@@ -43,9 +45,11 @@ NSUInteger bgTask;
 @property NSArray<AVAudioSession *> *outputs;
 @property NSString *portType, *category, *mode;
 + (instancetype)sharedInstance;
+- (BOOL)setActive:(BOOL)active error:(NSError **)error;
 @end
 @implementation AVAudioSession
 + (instancetype)sharedInstance { return [self new]; }
+- (BOOL)setActive:(BOOL)active error:(NSError **)error { if (active) audioSessionActivations++; return YES; }
 @end
 
 @interface RTCAudioSession : NSObject
@@ -1137,6 +1141,31 @@ int main(int argc, const char *argv[]) {
             [p provider:p.provider didActivateAudioSession:[AVAudioSession sharedInstance]];
             check([p.commandDelegate.results[@"unhold-listener"].value[@"sessionId"] isEqual:@"session"],
                 @"JS receives unhold event");
+        } else if ([scenario isEqual:@"unhold-activation-fallback"]) {
+            for (NSString *variant in @[@"fallback", @"callkit-activates", @"callkit-late"]) {
+                p = [CordovaCall new];
+                callKitAudioSessionActive = NO;
+                manualAudioSessionActivation = NO;
+                audioSessionActivations = 0;
+                NSUUID *ours = [NSUUID UUID];
+                p.activeCalls[@"session"] = [p newActiveCallEntryWithUUID:ours];
+                p.provider.calls = @[observedCall(ours, NO)];
+                callbackIds[@"unhold"] = [NSMutableArray new];
+                [p registerEvent:[[CDVInvokedUrlCommand alloc] initWithArguments:@[@"unhold"]
+                    callbackId:@"unhold-listener" className:@"" methodName:@""]];
+                setHeld(p, ours, NO, nil);
+                BOOL fallback = ![variant isEqual:@"callkit-activates"];
+                if (!fallback) [p provider:p.provider didActivateAudioSession:[AVAudioSession sharedInstance]];
+                drainMainQueue();
+                check(audioSessionActivations == (fallback ? 1 : 0), variant);
+                check(callKitAudioSessionActive, @"audio is active after unhold");
+                check([p.commandDelegate.results[@"unhold-listener"].value[@"sessionId"] isEqual:@"session"], @"JS receives unhold");
+                if ([variant isEqual:@"callkit-late"]) {
+                    [p provider:p.provider didActivateAudioSession:[AVAudioSession sharedInstance]];
+                    check(!manualAudioSessionActivation, @"late CallKit activation clears the fallback");
+                    check(p.commandDelegate.resultHistory[@"unhold-listener"].count == 1, @"unhold is emitted once");
+                }
+            }
         } else if ([scenario isEqual:@"ringing-before-hold"]) {
             for (NSString *variant in @[@"missed", @"answered", @"connected-at-end", @"explicit-hold"]) {
                 p = [CordovaCall new];
@@ -1339,6 +1368,7 @@ METHODS = [
     "timedOutPerformingAction:",
     "performSetHeldCallAction:",
     "callObserver:",
+    "_activateAudioSessionIfCallKitDidNotForSessionId:",
     "_resumeCallHeldForOtherAppCallMatchingUUID:",
     "_dismissRingingCall:",
     "_reportAndEndDummyCall",
@@ -1384,6 +1414,9 @@ class IOSCallLifecycleTests(unittest.TestCase):
 
     def test_no_resume_after_other_app_call(self):
         self.run_scenario("no-resume-after-other-app-call")
+
+    def test_unhold_activation_fallback(self):
+        self.run_scenario("unhold-activation-fallback")
 
     def test_ringing_before_hold(self):
         self.run_scenario("ringing-before-hold")

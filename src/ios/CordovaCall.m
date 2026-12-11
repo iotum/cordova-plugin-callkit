@@ -9,6 +9,9 @@
 #import <WebRTC/RTCAudioSessionConfiguration.h>
 
 static const NSUInteger MAX_PENDING_LOG_MESSAGES = 500;
+// After a cellular call interrupts a held call, CallKit can fulfill the unhold without ever calling
+// didActivateAudioSession; activate the session ourselves if it has not done so by then.
+static const NSTimeInterval UNHOLD_AUDIO_ACTIVATION_TIMEOUT = 1.0;
 
 @interface CordovaCall ()
 @property (nonatomic, copy) NSString *logCallbackId;
@@ -32,6 +35,8 @@ NSDictionary* pendingCallFromRecents;
 BOOL monitorAudioRouteChange = NO;
 // YES between CallKit's didActivateAudioSession and didDeactivateAudioSession
 BOOL callKitAudioSessionActive = NO;
+// YES while the active audio session was activated by the unhold fallback rather than by CallKit
+BOOL manualAudioSessionActivation = NO;
 BOOL enableDTMF = YES;
 PKPushRegistry *_voipRegistry;
 
@@ -1337,6 +1342,14 @@ NSString* const KEY_VOIP_PUSH_TOKEN = @"PK_deviceToken";
 
 - (void)provider:(CXProvider *)provider didActivateAudioSession:(AVAudioSession *)audioSession
 {
+    if (manualAudioSessionActivation) {
+        manualAudioSessionActivation = NO;
+        if (callKitAudioSessionActive) {
+            // WebRTC was already started by the unhold fallback.
+            [self logMessage:@"didActivateAudioSession: CallKit activated audio after the unhold fallback"];
+            return;
+        }
+    }
     NSString *routeOnActivate = ([[AVAudioSession sharedInstance].currentRoute.outputs count] > 0)
         ? [AVAudioSession sharedInstance].currentRoute.outputs[0].portType : @"none";
     [self logMessage:[NSString stringWithFormat:@"didActivateAudioSession: route=%@, category=%@, mode=%@",
@@ -1378,6 +1391,7 @@ NSString* const KEY_VOIP_PUSH_TOKEN = @"PK_deviceToken";
     [[RTCAudioSession sharedInstance] audioSessionDidDeactivate:audioSession];
     monitorAudioRouteChange = NO;
     callKitAudioSessionActive = NO;
+    manualAudioSessionActivation = NO;
 
     // Process deferred callbacks for didDeactivateAudioSession (hold, hangup/endCall).
 
@@ -1709,6 +1723,32 @@ NSString* const KEY_VOIP_PUSH_TOKEN = @"PK_deviceToken";
         }
     }
     [action fulfill];
+    if (!isOnHold) {
+        NSString *actionUUID = action.UUID.UUIDString;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(UNHOLD_AUDIO_ACTIVATION_TIMEOUT * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [self _activateAudioSessionIfCallKitDidNotForSessionId:sessionId unholdActionUUID:actionUUID];
+        });
+    }
+}
+
+- (void)_activateAudioSessionIfCallKitDidNotForSessionId:(NSString *)sessionId unholdActionUUID:(NSString *)actionUUID
+{
+    if (callKitAudioSessionActive) return;
+    NSMutableDictionary *entry = self.activeCalls[sessionId];
+    if (!entry || [entry[@"pendingEnd"] boolValue]) return;
+    // Removed from pending emits once didActivateAudioSession handles it.
+    if (![[entry[@"pendingActivateAudioSessionEmits"] valueForKey:@"uuid"] containsObject:actionUUID]) return;
+    CXCall *call = [self callForUUID:entry[@"callUUID"]];
+    if (!call || call.hasEnded || call.isOnHold) return;
+
+    [self logMessage:[NSString stringWithFormat:@"unhold: CallKit did not activate audio within %.1fs, activating it; sessionId=%@", UNHOLD_AUDIO_ACTIVATION_TIMEOUT, sessionId]];
+    NSError *error = nil;
+    if (![[AVAudioSession sharedInstance] setActive:YES error:&error]) {
+        [self logMessage:[NSString stringWithFormat:@"unhold: audio session activation failed; sessionId=%@ error=%@", sessionId, error]];
+        return;
+    }
+    [self provider:self.provider didActivateAudioSession:[AVAudioSession sharedInstance]];
+    manualAudioSessionActivation = YES;
 }
 
 // CXCallObserverDelegate. CallKit never unholds our call when another app's call ends, so do it here.
