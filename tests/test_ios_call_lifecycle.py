@@ -9,6 +9,7 @@ import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "src/ios/CordovaCall.m"
+APP_DELEGATE_SOURCE = ROOT / "src/ios/AppDelegateCordovaCall.m"
 
 PREAMBLE = r"""
 #import <Foundation/Foundation.h>
@@ -22,6 +23,15 @@ static NSUInteger audioSessionActivations = 0;
 static NSUInteger audioSessionActivationFailures = 0;
 static NSUInteger rtcAudioSessionActivations = 0;
 static void (^afterFailedActivation)(void) = nil;
+
+static NSUInteger nativeServiceStarts;
+static NSNotificationName const UIApplicationDidFinishLaunchingNotification = @"TestAppDidFinishLaunching";
+static void CordovaCallStartNativeService(void) { nativeServiceStarts++; }
+
+@interface CDVAppDelegate : NSObject
+@end
+@implementation CDVAppDelegate
+@end
 
 enum { CDVCommandStatus_OK = 1, CDVCommandStatus_ERROR = 9 };
 enum { CXHandleTypePhoneNumber, CXCallEndedReasonRemoteEnded, CXCallEndedReasonFailed };
@@ -136,12 +146,14 @@ NSUInteger bgTask;
 
 @interface CXAnswerCallAction : NSObject
 @property NSUUID *UUID, *callUUID;
-@property BOOL fulfilled;
+@property BOOL fulfilled, failed;
 - (instancetype)initWithCallUUID:(NSUUID *)uuid;
 - (void)fulfill;
+- (void)fail;
 @end
 @implementation CXAnswerCallAction
 - (void)fulfill { self.fulfilled = YES; }
+- (void)fail { self.failed = YES; }
 - (instancetype)initWithCallUUID:(NSUUID *)uuid {
     self = [super init]; self.UUID = [NSUUID UUID]; self.callUUID = uuid; return self;
 }
@@ -250,27 +262,23 @@ typedef NSString *PKPushType;
 @implementation PKPushPayload
 @end
 
-@interface FakePlugin : NSObject
-- (void)onReset;
-@end
-@implementation FakePlugin
-- (void)onReset {}
-@end
-
-@interface CordovaCall : FakePlugin
+@interface CordovaCall : NSObject
 @property NSMutableDictionary *activeCalls;
 @property NSMutableSet *endedSessionIds;
 @property NSMutableSet<NSUUID *> *otherAppCallUUIDs;
 @property NSMutableSet<NSUUID *> *dummyCallUUIDs;
 @property FakeCallKit *provider, *callController;
 @property FakeDelegate *commandDelegate;
-@property NSString *VoIPPushClassName, *VoIPPushMethodName, *VoIPPushCallbackId;
+@property NSString *VoIPPushCallbackId, *VoIPPushToken;
+@property NSMutableDictionary<NSString *, NSDictionary *> *pendingPushNotifications;
 @property CXCall *observedCall;
 @property (copy) NSString *logCallbackId;
 @property NSMutableArray<NSString *> *pendingLogMessages;
 @property NSUInteger droppedLogMessageCount;
 - (void)logMessage:(NSString *)message;
 - (void)sendLogMessage:(NSString *)line;
+- (void)sendTokenPluginResult;
+- (void)sendVoIPPushNotification:(NSDictionary *)notification;
 - (void)stopKeepAlive:(CDVInvokedUrlCommand *)command;
 - (void)setupAudioSession;
 - (void)_endBackgroundTask;
@@ -289,6 +297,7 @@ typedef NSString *PKPushType;
     self.dummyCallUUIDs = [NSMutableSet new];
     self.provider = [FakeCallKit new];
     self.callController = self.provider; self.commandDelegate = [FakeDelegate new];
+    self.pendingPushNotifications = [NSMutableDictionary new];
     self.VoIPPushCallbackId = @"push"; return self;
 }
 - (void)stopKeepAlive:(CDVInvokedUrlCommand *)command {}
@@ -355,9 +364,15 @@ static PKPushPayload *push(void) {
 }
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
+        NSString *scenario = @(argv[1]);
+        if ([scenario isEqual:@"native-launch-without-webview"]) {
+            check(nativeServiceStarts == 0, @"loading the plugin image alone does not start CallKit");
+            [[NSNotificationCenter defaultCenter] postNotificationName:UIApplicationDidFinishLaunchingNotification object:nil];
+            check(nativeServiceStarts == 1, @"process launch starts the native service synchronously without a Cordova view");
+            return 0;
+        }
         callbackIds = [NSMutableDictionary new];
         pendingCallResponses = [NSMutableArray new];
-        NSString *scenario = @(argv[1]);
         CordovaCall *p = [CordovaCall new];
         if ([scenario isEqual:@"report-answer-retry"]) {
             answer(p, @"first");
@@ -1027,11 +1042,12 @@ int main(int argc, const char *argv[]) {
             __block int completed = 0;
             [p pushRegistry:nil didReceiveIncomingPushWithPayload:push() forType:nil
                 withCompletionHandler:^{ completed++; }];
-            check(completed == 1 && !p.commandDelegate.results[@"push"], @"stale push discarded");
+            check(completed == 0 && !p.commandDelegate.results[@"push"], @"stale push discarded");
             check(!p.activeCalls[@"session"] && [p.endedSessionIds containsObject:@"session"],
                 @"stale push cannot recreate canceled entry");
             NSUUID *dummy = p.provider.reports.lastObject;
             p.provider.reportCompletion(nil);
+            check(completed == 1, @"stale push completes after dummy report");
             check([p.provider.ended.lastObject isEqual:dummy], @"dummy call ended");
             receive(p, @"fresh"); p.provider.reportCompletion(nil);
             check(![p.endedSessionIds containsObject:@"session"], @"explicit receive clears cancellation");
@@ -1049,9 +1065,10 @@ int main(int argc, const char *argv[]) {
             __block int completed = 0;
             [p pushRegistry:nil didReceiveIncomingPushWithPayload:push() forType:nil
                 withCompletionHandler:^{ completed++; }];
-            check(completed == 1 && !p.commandDelegate.results[@"push"], @"stale push discarded");
+            check(completed == 0 && !p.commandDelegate.results[@"push"], @"stale push discarded");
             NSUUID *dummy = p.provider.reports.lastObject;
             p.provider.reportCompletion(nil);
+            check(completed == 1, @"stale push completes after dummy report");
             check([p.provider.ended.lastObject isEqual:dummy], @"dummy call ended");
             check(!p.activeCalls[@"session"], @"no entry created");
         } else if ([scenario isEqual:@"dismiss-connected"]) {
@@ -1074,6 +1091,8 @@ int main(int argc, const char *argv[]) {
                 withCompletionHandler:^{ completed++; }];
             check(p.activeCalls[@"session"][@"callUUID"] == uuid, @"late observer push preserves UUID");
             check(p.provider.reports.lastObject == uuid, @"push re-reports existing UUID");
+            check(completed == 0, @"push waits for duplicate report completion");
+            p.provider.reportCompletion(nil);
             check(completed == 1, @"push completes once");
             check(p.commandDelegate.results[@"push"] != nil, @"active push forwarded");
         } else if ([scenario isEqual:@"push-after-end"]) {
@@ -1089,10 +1108,11 @@ int main(int argc, const char *argv[]) {
                 check([p.endedSessionIds containsObject:@"session"], @"retain ended marker");
                 check(!p.commandDelegate.results[@"push"], @"do not forward stale push");
                 check([callBackUrl isEqual:@"current-call-url"], @"do not overwrite callback URL");
-                check(completed == attempt + 1, @"stale push completes once");
+                check(completed == attempt, @"stale push waits for report");
                 check(![p.provider.reports.lastObject isEqual:uuid], @"dummy UUID");
                 NSUUID *dummy = p.provider.reports.lastObject;
                 p.provider.reportCompletion(nil);
+                check(completed == attempt + 1, @"stale push completes once");
                 check([p.provider.ended.lastObject isEqual:dummy], @"dummy ended");
             }
             answer(p, @"late");
@@ -1105,11 +1125,12 @@ int main(int argc, const char *argv[]) {
             check(p.activeCalls[@"session"] != nil, @"new session reported");
             check(p.provider.reports.count == 1, @"one incoming report");
             check(p.commandDelegate.results[@"push"] != nil, @"new push forwarded");
+            check(completed == 0, @"new push waits for report completion");
+            p.provider.reportCompletion(nil);
             check(completed == 1, @"new push completes once");
             check([p.endedSessionIds containsObject:@"another-session"], @"unrelated ended session preserved");
             if ([scenario isEqual:@"push-ui-answer-logs"]) {
                 callbackIds[@"answer"] = [NSMutableArray new];
-                p.provider.reportCompletion(nil);
                 CXAnswerCallAction *action = [[CXAnswerCallAction alloc] initWithCallUUID:p.provider.reports.lastObject];
                 [p provider:p.provider performAnswerCallAction:action];
                 check(action.fulfilled && pendingCallResponses.count == 0, @"answer waits for audio");
@@ -1120,6 +1141,47 @@ int main(int argc, const char *argv[]) {
                 check([p.commandDelegate.results[@"answer-listener"].value isEqual:push().dictionaryPayload[@"data"][@"payload"]],
                     @"replay delivers the original push payload");
             }
+        } else if ([scenario isEqual:@"cold-push-and-answer"]) {
+            callbackIds[@"answer"] = [NSMutableArray new];
+            p.commandDelegate = nil;
+            p.VoIPPushCallbackId = nil;
+            p.VoIPPushToken = @"cached-token";
+            PKPushPayload *payload = push();
+            NSString *original = @"{\"session_id\":\"session\",\"call_uuid\":\"id;from;to\",\"type\":\"incoming_phone_call\"}";
+            payload.dictionaryPayload = @{@"data": @{@"payload": original}};
+            __block int completed = 0;
+            [p pushRegistry:nil didReceiveIncomingPushWithPayload:payload forType:nil
+                withCompletionHandler:^{ completed++; }];
+            check(p.provider.reports.count == 1 && completed == 0, @"report with no Cordova bridge");
+            NSUUID *uuid = p.provider.reports.lastObject;
+            p.provider.reportCompletion(nil);
+            check(completed == 1, @"complete push without a WebView");
+            CXAnswerCallAction *action = [[CXAnswerCallAction alloc] initWithCallUUID:uuid];
+            [p provider:p.provider performAnswerCallAction:action];
+            check(action.fulfilled && pendingCallResponses.count == 0, @"cold answer waits for audio");
+            [p provider:p.provider didActivateAudioSession:[AVAudioSession sharedInstance]];
+            p.activeCalls[@"session"][@"callData"] = @"replacement";
+            p.commandDelegate = [FakeDelegate new];
+            CDVInvokedUrlCommand *pushListener = [[CDVInvokedUrlCommand alloc] initWithArguments:@[]
+                callbackId:@"late-push" className:@"" methodName:@""];
+            [p init:pushListener];
+            [p init:pushListener];
+            NSArray<CDVPluginResult *> *pushResults = p.commandDelegate.resultHistory[@"late-push"];
+            check(pushResults.count == 3 && [pushResults[0].value[@"deviceToken"] isEqual:@"cached-token"]
+                && [pushResults[1].value[@"extra"] isEqual:original] && pushResults[1].keepsCallback
+                && [pushResults[2].value[@"deviceToken"] isEqual:@"cached-token"], @"original push replayed only once");
+            CDVInvokedUrlCommand *answerListener = [[CDVInvokedUrlCommand alloc] initWithArguments:@[@"answer"]
+                callbackId:@"late-answer" className:@"" methodName:@""];
+            [p registerEvent:answerListener];
+            [p registerEvent:answerListener];
+            NSArray<CDVPluginResult *> *answers = p.commandDelegate.resultHistory[@"late-answer"];
+            check(answers.count == 1 && [answers.firstObject.value isEqual:original],
+                @"answer replays the exact original payload once even if active state changes");
+        } else if ([scenario isEqual:@"answer-for-unknown-call"]) {
+            CXAnswerCallAction *action = [[CXAnswerCallAction alloc] initWithCallUUID:[NSUUID UUID]];
+            [p provider:p.provider performAnswerCallAction:action];
+            check(action.failed && !action.fulfilled && pendingCallResponses.count == 0,
+                @"unknown action must not be accepted or queued");
         } else if ([scenario isEqual:@"already-connected"] || [scenario isEqual:@"outgoing"]) {
             p.activeCalls[@"session"] = [p newActiveCallEntryWithUUID:[NSUUID UUID]];
             p.observedCall = [CXCall new];
@@ -1383,7 +1445,7 @@ int main(int argc, const char *argv[]) {
             for (CDVPluginResult *result in logs) {
                 check(result.status == CDVCommandStatus_OK && result.keepsCallback, @"log result keeps callback open");
             }
-            [p onReset];
+            [p resetBridgeCallbacks];
             [p logMessage:@"line during reload"];
             drainMainQueue();
             [p registerLogListener:[[CDVInvokedUrlCommand alloc] initWithArguments:@[]
@@ -1436,13 +1498,16 @@ METHODS = [
     "_activateAudioSessionIfCallKitDidNotForSessionId:",
     "_resumeCallHeldForOtherAppCallMatchingUUID:",
     "_dismissRingingCall:",
-    "_reportAndEndDummyCall",
+    "_reportAndEndDummyCallWithCompletion:",
     "newActiveCallEntryWithUUID:",
     "didReceiveIncomingPushWithPayload:",
+    "sendVoIPPushNotification:",
+    "sendTokenPluginResult",
+    "init:",
     "logMessage:",
     "registerLogListener:",
     "sendLogMessage:",
-    "onReset",
+    "resetBridgeCallbacks",
 ]
 
 
@@ -1464,7 +1529,13 @@ class IOSCallLifecycleTests(unittest.TestCase):
         cls.addClassCleanup(cls.temp.cleanup)
         harness = pathlib.Path(cls.temp.name) / "lifecycle.m"
         cls.binary = pathlib.Path(cls.temp.name) / "lifecycle"
-        harness.write_text(PREAMBLE + "\n".join(methods) + "\n@end\n" + TESTS)
+        launch_source = APP_DELEGATE_SOURCE.read_text()
+        launch_method_start = launch_source.index("+ (void)load\n")
+        launch_method_end = launch_source.index("\n}\n", launch_method_start) + len("\n}\n")
+        launch_category = "\n@implementation CDVAppDelegate (CordovaCall)\n" + (
+            launch_source[launch_method_start:launch_method_end]
+        ) + "@end\n"
+        harness.write_text(PREAMBLE + "\n".join(methods) + "\n@end\n" + launch_category + TESTS)
         subprocess.run(
             ["xcrun", "clang", "-fobjc-arc", "-fblocks", "-Werror",
              "-framework", "Foundation", str(harness), "-o", str(cls.binary)],
@@ -1614,6 +1685,15 @@ class IOSCallLifecycleTests(unittest.TestCase):
 
     def test_new_push(self):
         self.run_scenario("new-push")
+
+    def test_cold_push_and_answer_replay_once_without_webview(self):
+        self.run_scenario("cold-push-and-answer")
+
+    def test_native_service_starts_without_webview(self):
+        self.run_scenario("native-launch-without-webview")
+
+    def test_answer_for_unknown_call_fails(self):
+        self.run_scenario("answer-for-unknown-call")
 
     def test_push_ui_answer_logs_follow_lifecycle(self):
         self.assert_scenario_logs("push-ui-answer-logs", (

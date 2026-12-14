@@ -1,31 +1,9 @@
 #import <Cordova/Cordova.h>
-#import <Foundation/Foundation.h>
-#import <UIKit/UIKit.h>
-#import <PushKit/PushKit.h>
-#import <CallKit/CallKit.h>
 
-@protocol RTCAudioSessionDelegate;
+FOUNDATION_EXPORT void CordovaCallStartNativeService(void);
 
-@interface CordovaCall : CDVPlugin <PKPushRegistryDelegate, CXProviderDelegate, CXCallObserverDelegate, RTCAudioSessionDelegate>
-
-// PushKit
-@property (nonatomic, copy) NSString *VoIPPushCallbackId;
-@property (nonatomic, copy) NSString *VoIPPushClassName;
-@property (nonatomic, copy) NSString *VoIPPushMethodName;
-@property (nonatomic, copy) NSString *VoIPPushToken;
-
+@protocol CordovaCallCommands
 - (void)init:(CDVInvokedUrlCommand*)command;
-
-// CallKit
-@property (nonatomic, strong) CXProvider *provider;
-@property (nonatomic, strong) CXCallController *callController;
-@property (nonatomic, strong) NSMutableDictionary<NSString *, NSMutableDictionary *> *activeCalls; // Stores each active call, mapped by call ID
-@property (nonatomic, strong) NSMutableSet<NSString *> *endedSessionIds; // Sessions whose call was torn down
-@property (nonatomic, strong) NSMutableSet<NSUUID *> *otherAppCallUUIDs; // Live calls owned by other CallKit apps
-
-- (void)updateProviderConfig;
-- (void)setupAudioSession;
-- (void)teardownAudioSession;
 - (void)setupAudioSession:(CDVInvokedUrlCommand*)command;
 
 - (void)setAppName:(CDVInvokedUrlCommand*)command;
@@ -63,8 +41,7 @@
 - (void)wsClose:(CDVInvokedUrlCommand*)command;
 - (void)log:(CDVInvokedUrlCommand*)command;
 - (void)registerLogListener:(CDVInvokedUrlCommand *)command;
+@end
 
-- (void)receiveCallFromRecents:(NSNotification *) notification;
-- (void)handleAudioRouteChange:(NSNotification *) notification;
-
+@interface CordovaCall : CDVPlugin <CordovaCallCommands>
 @end
