@@ -36,6 +36,12 @@ You guys might be wondering, so far it is all about iOS, how about Android? As f
 
 On iOS, if the user declines before JavaScript registers a `reject` listener, the event is replayed on registration with the original call payload.
 
+# iOS: cold-start incoming calls
+
+The plugin initializes one native CallKit provider and PushKit registry at application launch, independently of the Cordova WebView. It reports a VoIP push to CallKit before waiting for any JavaScript. When the WebView starts, registering `VoIPPushNotification` replays buffered pushes for calls that are still active. Registering `CordovaCall.on('answer', ...)` replays any queued system UI answer with the original JSON payload, once CallKit has activated audio.
+
+To verify on a physical device, start with the app process not running and send a real VoIP push. The native console should show `Native CallKit and PushKit initialized`, `didReceiveIncomingPush`, and a successful incoming CallKit report without first opening the app. Answer from the system call screen and confirm Facetalk receives the original call payload once.
+
 # iOS: answering outside the CallKit UI
 
 When the user answers from somewhere other than the CallKit UI (e.g. an in-app button or a Live Activity), call
